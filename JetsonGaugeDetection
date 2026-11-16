@@ -1,153 +1,470 @@
 """
-Analog gauge reading with YOLO-pose (Ultralytics).
-pip install ultralytics opencv-python
+Analog gauge reading with YOLO-pose (Ultralytics) + needle refinement.
+
+Usage (from the gauge_project folder):
+    py GaugeReader.py train
+    py GaugeReader.py "C:\\path\\to\\photo.jpg"                 (range read from the dial)
+    py GaugeReader.py "C:\\path\\to\\photo.jpg" --range 0 1.6 --unit bar   (range given)
+    py GaugeReader.py rtsp://camera-ip/stream --range 0 10
+    py GaugeReader.py photo.jpg --model runs/pose/train-6/weights/best.pt
+    py GaugeReader.py photo.jpg --no-refine        (model keypoints only)
+
+2 KB camera pipeline (camera module compresses and transmits, Jetson reads):
+    py make_compressed_dataset.py                  (build datasets/gauges_2kb once)
+    py GaugeReader.py train --compressed           (train on 2 KB images -> runs/pose/train_2kb)
+    py GaugeReader.py received.webp --compressed   (read an image the camera sent)
+    py GaugeReader.py photo.jpg --compressed       (full photo: compressed like the camera first)
+    In receiver code: read_gauge_bytes(received_bytes, vrange=(0, 25))
 
 Pipeline:
-  1. A YOLO pose model detects each gauge and 4 keypoints:
-       0 = dial center (needle pivot)
-       1 = needle tip
-       2 = min scale mark
-       3 = max scale mark
-  2. Geometry converts the needle angle into a value.
-
----------------------------------------------------------------
-DATASET (YOLO pose format), file: gauges.yaml
----------------------------------------------------------------
-path: datasets/gauges
-train: images/train
-val: images/val
-kpt_shape: [4, 3]          # 4 keypoints, (x, y, visibility)
-flip_idx: [0, 1, 2, 3]
-names:
-  0: gauge
-
-Each label .txt line (all values normalized 0-1):
-  class cx cy w h  x0 y0 v0  x1 y1 v1  x2 y2 v2  x3 y3 v3
-
-Label with CVAT, Label Studio or Roboflow (all export YOLO pose format).
-A few hundred labeled images from your own factory cameras is a good start.
-
-IMPORTANT: disable horizontal flip augmentation. A mirrored gauge turns
-clockwise into counter-clockwise and teaches the model wrong geometry.
----------------------------------------------------------------
+  1. YOLO pose finds each gauge and 4 keypoints:
+       0 = dial center (needle pivot), 1 = needle tip, 2 = MIN mark, 3 = MAX mark
+  2. Duplicate boxes on the same gauge are removed.
+  3. Refinement (image analysis around the model's points):
+       - the needle angle is measured by scanning rays out from the center and
+         picking the darkest one in the outer part of the dial. Only the long
+         needle reaches that far, so the short counterweight tail is ignored.
+     If the dial has too little contrast for this, the model's tip is used.
+  4. Sanity checks flag readings whose geometry doesn't look like a gauge.
+  5. Range: if --range isn't given, the numbers printed on the dial are read
+     with OCR (py -m pip install easyocr). Each number is placed on the scale
+     using the MIN/MAX marks, and a straight-line fit through all of them gives
+     the values at the MIN and MAX marks, so one misread number doesn't break it.
+     If that fails, 0-10 is used and the reading is flagged.
+  6. Angle -> value.
 """
 
+import argparse
 import math
+import re
+import statistics
 import sys
+from pathlib import Path
 
 import cv2
+import numpy as np
 from ultralytics import YOLO
 
 
 # ------------------------------------------------------------------
 # Training
 # ------------------------------------------------------------------
+def train_compressed(epochs=60):
+    """
+    Train on the 2 KB images the camera module transmits (datasets/gauges_2kb,
+    built by make_compressed_dataset.py). Saved to runs/pose/train_2kb*.
+    """
+    if not Path("gauges_2kb.yaml").exists():
+        sys.exit("gauges_2kb.yaml not found. First run: py make_compressed_dataset.py")
+    model = YOLO("yolo11n-pose.pt")
+    model.train(
+        data="gauges_2kb.yaml",
+        name="train_2kb",
+        epochs=epochs,
+        imgsz=256,           # the 2 KB images are ~200-256 px; no point upscaling to 640
+        batch=32,
+        # every image is one zoomed-in gauge, like the camera sends:
+        mosaic=0.0,          # mosaic would shrink gauges to a quarter of the frame
+        scale=0.2,           # mild zoom changes (camera zoom isn't exact)
+        translate=0.05,
+        degrees=20,          # rotation doesn't change the reading
+        perspective=0.0005,
+        fliplr=0.0,          # never mirror gauges
+        flipud=0.0,
+        # images are grayscale: only brightness variation is meaningful
+        hsv_h=0.0,
+        hsv_s=0.0,
+        hsv_v=0.4,
+        mixup=0.0,
+        cutmix=0.0,
+    )
+
+
 def train():
-    model = YOLO("yolo11n-pose.pt")   # pretrained pose weights; use s/m for more accuracy
+    model = YOLO("yolo11n-pose.pt")   # yolo11s-pose.pt is more accurate but slower
     model.train(
         data="gauges.yaml",
         epochs=30,
         imgsz=640,
-        fliplr=0.0,      # no horizontal flips (see note above)
-        degrees=10,      # small rotations are fine
+        # geometry
+        fliplr=0.0,          # never mirror gauges (clockwise would become counter-clockwise)
+        flipud=0.0,
+        degrees=20,          # rotation doesn't change the reading
+        scale=0.5,
+        translate=0.1,
+        perspective=0.0005,  # slight side-on views
         mosaic=1.0,
+        close_mosaic=5,
+        # lighting / color: helps synthetic -> real
+        hsv_h=0.015,
+        hsv_s=0.7,
+        hsv_v=0.5,
+        mixup=0.0,
+        cutmix=0.0,
     )
-    # Best weights end up in runs/pose/train/weights/best.pt
 
 
 # ------------------------------------------------------------------
-# Geometry: keypoints -> value
+# Geometry
 # ------------------------------------------------------------------
 def _angle_deg(center, point):
-    """Angle of point around center, degrees, standard math convention
-    (counter-clockwise positive). Image y points down, so flip it."""
-    dx = point[0] - center[0]
-    dy = center[1] - point[1]
-    return math.degrees(math.atan2(dy, dx)) % 360
+    """Angle of point around center, degrees, counter-clockwise positive (image y flipped)."""
+    return math.degrees(math.atan2(center[1] - point[1], point[0] - center[0])) % 360
 
 
 def _cw(from_deg, to_deg):
     """Clockwise angle travelled from from_deg to to_deg (0-360)."""
     return (from_deg - to_deg) % 360
 
-
-def read_value(center, tip, min_mark, max_mark, vmin, vmax):
-    """Linear gauge: value proportional to clockwise angle from the min mark."""
+def needle_fraction(center, tip_angle, min_mark, max_mark):
+    """Needle position as a fraction of full scale (0 = MIN mark, 1 = MAX mark)."""
     a_min = _angle_deg(center, min_mark)
     a_max = _angle_deg(center, max_mark)
-    a_tip = _angle_deg(center, tip)
-
-    sweep = _cw(a_min, a_max)       # e.g. ~270 deg on a typical pressure gauge
-    needle = _cw(a_min, a_tip)
-
-    # Needle slightly below the min mark (in the dead zone) -> treat as negative
-    dead_zone = 360 - sweep
-    if needle > sweep + dead_zone / 2:
+    sweep = _cw(a_min, a_max)
+    needle = _cw(a_min, tip_angle)
+    if needle > sweep + (360 - sweep) / 2:      # slightly below MIN, in the dead zone
         needle -= 360
+    return needle / sweep if sweep else float("nan")
 
-    frac = needle / sweep
+
+def read_value(center, tip, min_mark, max_mark, vmin, vmax):
+    """Kept for compatibility: value from 4 keypoints."""
+    frac = needle_fraction(center, _angle_deg(center, tip), min_mark, max_mark)
     return vmin + frac * (vmax - vmin)
+
+
+# ------------------------------------------------------------------
+# Refinement
+# ------------------------------------------------------------------
+def _gray(frame):
+    g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    return cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(g)
+
+
+def scan_needle(gray, center, radius, step=0.5, inner=0.45, outer=0.8):
+    """
+    Darkness along rays from the center, sampled between inner*R and outer*R.
+    Returns (angle_deg, contrast). Contrast = how much darker the best ray is
+    than a typical ray (0..1); low contrast means the scan isn't reliable.
+    """
+    angles = np.deg2rad(np.arange(0, 360, step))
+    radii = np.linspace(inner * radius, outer * radius, 40)
+    mx = (center[0] + np.outer(np.cos(angles), radii)).astype(np.float32)
+    my = (center[1] - np.outer(np.sin(angles), radii)).astype(np.float32)
+    samples = cv2.remap(gray, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    profile = samples.astype(np.float32).mean(axis=1)
+    k = max(int(2 / step), 1)                       # ~2 degree circular smoothing
+    profile = np.convolve(np.r_[profile[-k:], profile, profile[:k]],
+                          np.ones(2 * k + 1) / (2 * k + 1), mode="same")[k:-k]
+    i = int(np.argmin(profile))
+    med = float(np.median(profile))
+    contrast = (med - profile[i]) / (med + 1e-6)
+    return float(np.rad2deg(angles[i])), float(contrast)
+
+
+# ------------------------------------------------------------------
+# Automatic range (OCR of the scale numbers)
+# ------------------------------------------------------------------
+_OCR = None
+_NUM = re.compile(r"^-?\d+(\.\d+)?$")
+DEFAULT_RANGE = (0.0, 10.0)
+
+
+def _get_ocr():
+    """EasyOCR reader, created once. Returns None if EasyOCR isn't installed."""
+    global _OCR
+    if _OCR is None:
+        try:
+            import easyocr
+            import torch
+            _OCR = easyocr.Reader(["en"], gpu=torch.cuda.is_available(), verbose=False)
+        except Exception as e:  # not installed or failed to load
+            print(f"Auto range unavailable ({e.__class__.__name__}). "
+                  "Install it with: py -m pip install easyocr   (or pass --range MIN MAX)")
+            _OCR = False
+    return _OCR or None
+
+
+def ocr_numbers(frame, center, radius):
+    """Numbers printed on the dial: list of (x, y, value) in frame coordinates."""
+    reader = _get_ocr()
+    if reader is None:
+        return []
+    pad = int(radius * 1.2)
+    x0, y0 = max(int(center[0]) - pad, 0), max(int(center[1]) - pad, 0)
+    x1, y1 = min(int(center[0]) + pad, frame.shape[1]), min(int(center[1]) + pad, frame.shape[0])
+    crop = frame[y0:y1, x0:x1]
+    if crop.size == 0:
+        return []
+    scale = max(1.0, 400.0 / max(crop.shape[:2]))     # small dials: enlarge text for OCR
+    if scale > 1:
+        crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    found = []
+    for box, text, conf in reader.readtext(crop, allowlist="0123456789.,-"):
+        text = text.replace(",", ".").strip(".")
+        if conf < 0.3 or not _NUM.match(text):
+            continue
+        xs, ys = [p[0] for p in box], [p[1] for p in box]
+        found.append((x0 + sum(xs) / 4 / scale, y0 + sum(ys) / 4 / scale, float(text)))
+    return found
+
+
+def _nice(v):
+    return float(f"{v:.3g}")
+
+
+def fit_range(labels, center, radius, mn, mx, tol=0.08):
+    """
+    Straight-line fit value = a + b * fraction through the dial numbers.
+    Robust (RANSAC over pairs): misread numbers and stray text such as serial
+    numbers are ignored. Returns (vmin, vmax, used, total) or None.
+    """
+    pts = []
+    for x, y, v in labels:
+        d = math.dist(center, (x, y))
+        if not 0.3 * radius <= d <= 1.2 * radius:
+            continue
+        f = needle_fraction(center, _angle_deg(center, (x, y)), mn, mx)
+        if -0.12 <= f <= 1.12:
+            pts.append((f, v))
+    if len(pts) < 2:
+        return None
+
+    best = None
+    for i, (f1, v1) in enumerate(pts):
+        for f2, v2 in pts[i + 1:]:
+            if abs(f2 - f1) < 0.1 or v1 == v2:
+                continue
+            b = (v2 - v1) / (f2 - f1)
+            if b <= 0:                                  # values must increase clockwise
+                continue
+            a = v1 - b * f1
+            inl = [(f, v) for f, v in pts if abs(v - (a + b * f)) <= tol * b]
+            err = sum(abs(v - (a + b * f)) for f, v in inl) / b
+            if best is None or len(inl) > len(best[0]) or (len(inl) == len(best[0]) and err < best[1]):
+                best = (inl, err)
+    if best is None or len(best[0]) < 2:
+        return None
+    inliers = best[0]
+    b, a = np.polyfit([f for f, _ in inliers], [v for _, v in inliers], 1)
+    if b <= 0:
+        return None
+    vmin, vmax = a, a + b
+
+    # snap to the scale's step (e.g. 0, 0.4, 0.8 ... -> multiples of 0.4)
+    vals = sorted({v for _, v in inliers})
+    if len(vals) >= 2:
+        step = statistics.median(np.diff(vals))
+        for name in ("vmin", "vmax"):
+            v = vmin if name == "vmin" else vmax
+            snapped = round(v / step) * step
+            # with 3+ numbers the step is reliable: always snap (perspective
+            # distortion can push the extrapolated end ~1/3 of a step off)
+            if len(vals) >= 3 or abs(v - snapped) <= 0.3 * step:
+                if name == "vmin":
+                    vmin = snapped
+                else:
+                    vmax = snapped
+    return _nice(vmin), _nice(vmax), len(inliers), len(pts)
+
+
+def sanity_issues(center, tip, mn, mx, radius):
+    issues = []
+    d_min, d_max = math.dist(center, mn), math.dist(center, mx)
+    if radius < 5:
+        return ["gauge too small"]
+    if abs(d_min - d_max) / max(d_min, d_max) > 0.35:
+        issues.append("MIN/MAX marks at different distances from center")
+    sweep = _cw(_angle_deg(center, mn), _angle_deg(center, mx))
+    if not 120 <= sweep <= 345:
+        issues.append(f"unusual scale sweep ({sweep:.0f} deg)")
+    if math.dist(center, tip) < 0.25 * radius:
+        issues.append("needle tip very close to center")
+    return issues
 
 
 # ------------------------------------------------------------------
 # Inference
 # ------------------------------------------------------------------
-# Range per gauge. In a real deployment, map each camera/gauge ID to its range.
-GAUGE_MIN = 0.0
-GAUGE_MAX = 10.0
-UNIT = "bar"
 KPT_CONF = 0.5
 
 
-def process_frame(model, frame):
+def dedupe(boxes, scores, overlap=0.6):
+    """Drop boxes mostly inside a higher-confidence box (same gauge detected twice)."""
+    keep = []
+    for i in np.argsort(-scores):
+        a = boxes[i]
+        area_a = (a[2] - a[0]) * (a[3] - a[1])
+        dup = False
+        for j in keep:
+            b = boxes[j]
+            iw = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+            ih = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+            area_b = (b[2] - b[0]) * (b[3] - b[1])
+            if iw * ih / max(min(area_a, area_b), 1e-6) > overlap:
+                dup = True
+                break
+        if not dup:
+            keep.append(i)
+    return keep
+
+
+def process_frame(model, frame, vrange, unit, refine=True, verbose=True, range_cache=None):
+    """vrange = (min, max), or None to read the range from the dial."""
     results = model(frame, verbose=False)[0]
-    if results.keypoints is None:
-        return frame
+    readings = []
+    if results.keypoints is None or len(results.boxes) == 0:
+        if verbose:
+            print("No gauge detected.")
+        return frame, readings
 
     boxes = results.boxes.xyxy.cpu().numpy()
-    kpts = results.keypoints.xy.cpu().numpy()        # (N, 4, 2)
-    confs = results.keypoints.conf
-    confs = confs.cpu().numpy() if confs is not None else None
+    scores = results.boxes.conf.cpu().numpy()
+    kpts = results.keypoints.xy.cpu().numpy()
+    kconf = results.keypoints.conf
+    kconf = kconf.cpu().numpy() if kconf is not None else None
+    gray = _gray(frame) if refine else None
 
-    for i, (box, kp) in enumerate(zip(boxes, kpts)):
-        x1, y1, x2, y2 = map(int, box)
+    for n, i in enumerate(dedupe(boxes, scores), 1):
+        x1, y1, x2, y2 = map(int, boxes[i])
+        center, tip, mn, mx = [tuple(map(float, p)) for p in kpts[i]]
         cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
 
-        if confs is not None and confs[i].min() < KPT_CONF:
-            cv2.putText(frame, "low confidence", (x1, y1 - 8),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+        if kconf is not None and kconf[i].min() < KPT_CONF:
+            cv2.putText(frame, "low confidence", (x1, y1 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+            if verbose:
+                print(f"Gauge {n}: low keypoint confidence, no reading")
             continue
 
-        center, tip, mn, mx = kp
-        value = read_value(center, tip, mn, mx, GAUGE_MIN, GAUGE_MAX)
+        radius = (math.dist(center, mn) + math.dist(center, mx)) / 2
+        tip_angle = _angle_deg(center, tip)
+        method = "model"
+        disagree = False
 
-        # Draw needle and marks for visual checking
+        if refine and radius >= 15:
+            scan_angle, contrast = scan_needle(gray, center, radius)
+            if contrast >= 0.15:
+                diff = abs((scan_angle - tip_angle + 180) % 360 - 180)
+                disagree = diff > 60
+                tip_angle = scan_angle
+                method = "refined"
+            tip = (center[0] + 0.8 * radius * math.cos(math.radians(tip_angle)),
+                   center[1] - 0.8 * radius * math.sin(math.radians(tip_angle)))
+
+        issues = sanity_issues(center, tip, mn, mx, radius)
+
+        # ---- range: given, cached (video), or read from the dial ----
+        range_note = "given"
+        if vrange is not None:
+            vmin, vmax = vrange
+        elif range_cache is not None and n in range_cache:
+            vmin, vmax = range_cache[n]
+            range_note = "auto"
+        else:
+            fit = fit_range(ocr_numbers(frame, center, radius), center, radius, mn, mx)
+            if fit:
+                vmin, vmax, used, total = fit
+                range_note = f"auto, {used} of {total} dial numbers agree"
+                if range_cache is not None:
+                    range_cache[n] = (vmin, vmax)
+            else:
+                vmin, vmax = DEFAULT_RANGE
+                range_note = "not detected, using 0-10"
+                issues.append("couldn't read the scale numbers - pass --range MIN MAX")
+
+        frac = needle_fraction(center, tip_angle, mn, mx)
+        value = vmin + frac * (vmax - vmin)
+        if disagree:
+            issues.append("model and image analysis disagree on needle direction - "
+                          "check the drawing; compare with --no-refine")
+
         c = tuple(map(int, center))
         cv2.line(frame, c, tuple(map(int, tip)), (0, 0, 255), 2)
+        cv2.circle(frame, c, 4, (0, 255, 255), -1)
         for p, col in ((mn, (255, 0, 0)), (mx, (255, 0, 255))):
             cv2.circle(frame, tuple(map(int, p)), 5, col, -1)
+        text = f"{value:.2f} {unit}" + (" ?" if issues else "")
+        cv2.putText(frame, text, (x1, max(y1 - 8, 20)), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                    (0, 165, 255) if issues else (0, 255, 0), 2)
+        cv2.putText(frame, f"range {vmin:g}-{vmax:g}", (x1, min(y2 + 22, frame.shape[0] - 5)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
 
-        cv2.putText(frame, f"{value:.2f} {UNIT}", (x1, y1 - 8),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
-    return frame
+        readings.append({"value": value, "fraction": frac, "range": (vmin, vmax),
+                         "method": method, "issues": issues})
+        if verbose:
+            print(f"Gauge {n}: {value:.3f} {unit}  ({100 * frac:.1f}% of scale, {method})")
+            print(f"   range: {vmin:g} to {vmax:g} {unit} ({range_note})")
+            for s in issues:
+                print(f"   check: {s}")
+    return frame, readings
 
 
-def run(source, weights="runs/pose/train-5/weights/best.pt"):
+def latest_model(compressed=False):
+    """Newest best.pt; compressed=True picks the 2 KB models (runs/pose/train_2kb*)."""
+    found = [p for p in Path("runs/pose").glob("*/weights/best.pt")
+             if ("2kb" in p.parent.parent.name) == compressed]
+    if not found:
+        sys.exit("No trained model found. Run: py GaugeReader.py train"
+                 + (" --compressed" if compressed else ""))
+    return str(max(found, key=lambda p: p.stat().st_mtime))
+
+
+# ------------------------------------------------------------------
+# Jetson side: read a 2 KB image received from the camera module
+# ------------------------------------------------------------------
+_MODEL_CACHE = {}
+
+
+def read_gauge_bytes(data, vrange=None, unit="bar", weights=None, refine=True, verbose=False):
+    """
+    Decode the bytes the camera transmitted and read the gauge.
+    Returns (annotated_image, readings). Use this in your radio-receiver code:
+
+        from GaugeReader import read_gauge_bytes
+        image, readings = read_gauge_bytes(received_bytes, vrange=(0, 25))
+        print(readings[0]["value"] if readings else "no gauge")
+    """
+    weights = weights or latest_model(compressed=True)
+    if weights not in _MODEL_CACHE:
+        _MODEL_CACHE[weights] = YOLO(weights)
+    frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        return None, []
+    return process_frame(_MODEL_CACHE[weights], frame, vrange, unit, refine, verbose=verbose)
+
+
+IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".jfif", ".tif", ".tiff")
+
+
+def run(source, weights, vrange, unit, refine, compressed=False, budget=2048):
+    print(f"Using model: {weights}")
     model = YOLO(weights)
 
-    if str(source).lower().endswith((".jpg", ".jpeg", ".png", ".bmp")):
-        frame = cv2.imread(source)
-        cv2.imwrite("gauge_result.jpg", process_frame(model, frame))
+    if str(source).lower().endswith(IMG_EXTS):
+        frame = cv2.imdecode(np.fromfile(source, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            sys.exit(f"Could not open {source}")
+        if compressed and max(frame.shape[:2]) > 320:
+            # a full-size photo: compress it the way the camera module would
+            from compress_gauge import compress_gauge
+            data, info = compress_gauge(frame, budget=budget)
+            Path("camera_view." + info["format"]).write_bytes(data)
+            print(f"Camera compression: {info['bytes']} bytes, {info['size']}x{info['size']} px "
+                  f"-> camera_view.{info['format']}")
+            frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        frame, _ = process_frame(model, frame, vrange, unit, refine)
+        cv2.imwrite("gauge_result.jpg", frame)
         print("Saved gauge_result.jpg")
         return
 
-    # Video file, webcam index, or RTSP stream from a factory camera
     cap = cv2.VideoCapture(int(source) if str(source).isdigit() else source)
+    cache = {}          # video: read each gauge's range once, not every frame
     while cap.isOpened():
         ok, frame = cap.read()
         if not ok:
             break
-        cv2.imshow("Gauge reader", process_frame(model, frame))
+        frame, _ = process_frame(model, frame, vrange, unit, refine, verbose=False, range_cache=cache)
+        cv2.imshow("Gauge reader", frame)
         if cv2.waitKey(1) & 0xFF == ord("q"):
             break
     cap.release()
@@ -155,10 +472,24 @@ def run(source, weights="runs/pose/train-5/weights/best.pt"):
 
 
 if __name__ == "__main__":
-    # python gauge_reader.py train
-    # python gauge_reader.py image.jpg
-    # python gauge_reader.py rtsp://camera-ip/stream
     if len(sys.argv) > 1 and sys.argv[1] == "train":
-        train()
-    else:
-        run(sys.argv[1] if len(sys.argv) > 1 else "0")
+        tp = argparse.ArgumentParser()
+        tp.add_argument("train")
+        tp.add_argument("--compressed", action="store_true", help="train on the 2 KB dataset")
+        tp.add_argument("--epochs", type=int, default=60)
+        t = tp.parse_args()
+        train_compressed(t.epochs) if t.compressed else train()
+        sys.exit()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("source", nargs="?", default="0", help="image, video, webcam index or RTSP URL")
+    ap.add_argument("--range", nargs=2, type=float, default=None, metavar=("MIN", "MAX"),
+                    help="gauge range; if left out, it's read from the dial numbers")
+    ap.add_argument("--unit", default="bar")
+    ap.add_argument("--model", default=None, help="default: newest runs/pose/*/weights/best.pt")
+    ap.add_argument("--compressed", action="store_true",
+                    help="use the 2 KB model; full-size photos are first compressed like the camera does")
+    ap.add_argument("--budget", type=int, default=2048, help="bytes per image for --compressed")
+    ap.add_argument("--no-refine", action="store_true", help="use the model's keypoints only")
+    a = ap.parse_args()
+    run(a.source, a.model or latest_model(a.compressed), tuple(a.range) if a.range else None,
+        a.unit, not a.no_refine, a.compressed, a.budget)
