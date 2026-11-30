@@ -31,7 +31,7 @@ marker='# Managed by SeeMore setup-app/install-jetson.sh'
 work=$(mktemp -d)
 trap 'rm -f -- "$work/unit" "$work/previous"; rmdir -- "$work"' EXIT
 
-for file in server.py controller.py vision.py requirements.txt static/index.html static/app.js static/style.css; do
+for file in server.py controller.py preview_profiles.py vision.py requirements.txt static/index.html static/app.js static/style.css; do
   [[ -f "$app_dir/$file" ]] || { echo "Missing app file: $file" >&2; exit 1; }
 done
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 6) else "Python 3.6 or newer is required.")'
@@ -85,7 +85,7 @@ def argument(value):
     return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
 
 digest = hashlib.sha256()
-for name in ('server.py', 'controller.py', 'vision.py', 'requirements.txt'):
+for name in ('server.py', 'controller.py', 'preview_profiles.py', 'vision.py', 'requirements.txt'):
     digest.update((Path(app) / name).read_bytes())
 print(marker)
 print('# App version: ' + digest.hexdigest())

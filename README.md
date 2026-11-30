@@ -29,5 +29,6 @@ Power the camera head and connect the base Heltec to the computer with a USB dat
 
 - [Setup app](setup-app/) — browser UI, USB controller, lens selection, gauge selection and optional vision integration.
 - [Firmware](Firmware/) — both Heltec sketches, image compression and transfer, authenticated radio protocol, and USB provisioning tool.
+- [Offline compression for training images](training/compression/README.md) — turn gauge photos into the grayscale JPEGs used by the wide-angle preview or the telephoto gauge reader.
 - [Gauge reader](JetsonGaugeDetection) — the team's Python implementation. See [enabling automatic readings](setup-app/README.md#enable-the-optional-gauge-reading) for the required model.
 - [LoRa receive](LoRaCodeRx/) and [transmit](LoRaCodeTx/) examples and the [original Arduino toolchain notes](docs/arduino-toolchain.md) document the earlier bring-up work.

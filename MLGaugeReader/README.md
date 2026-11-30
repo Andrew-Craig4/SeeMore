@@ -1,3 +1,5 @@
+To prepare training photos with the deployed setup app’s **telephoto or wide-angle JPEG settings**, see the [offline camera compression exporter](../training/compression/README.md). The `compress_gauge` script below supports separate byte-budget experiments.
+
 There are three files inside the Machine Learning Gauge Reader file
 1. Gauge Reader.py
 2. Compress_gauge.py

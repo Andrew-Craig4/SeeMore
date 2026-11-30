@@ -10,9 +10,9 @@ import threading
 import time
 
 import serial
+from preview_profiles import PREVIEWS
 
 
-PREVIEWS = {"wide": {"out": 240, "q": 40}, "tele": {"out": 288, "q": 45}}
 MAX_LINE = 65536  # The node returns up to 32 KiB of JPEG, base64-encoded.
 RADIO_METRICS = re.compile(r"\(rssi (-?\d+), snr (-?\d+)\)")
 MODE_REPLY = re.compile(r"!SM MODE (ON|OFF) (READY|WAIT)")
