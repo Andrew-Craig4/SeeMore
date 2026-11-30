@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#eeeee7">
+  <title>SeeMore · Camera console</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='5' fill='%231a201e'/%3E%3Cpath d='M13 9h9L12 31H3zM26 9h9L25 31h-9z' fill='%23ff783e'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-signal" viewBox="0 0 24 24"><path d="M4 20v-3m5 3v-7m5 7V9m5 11V4"/></symbol>
+    <symbol id="i-camera" viewBox="0 0 24 24"><path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="4"/></symbol>
+    <symbol id="i-view" viewBox="0 0 24 24"><path d="M3 9V4h5m8 0h5v5m0 6v5h-5m-8 0H3v-5"/><circle cx="12" cy="12" r="3.1"/></symbol>
+    <symbol id="i-move" viewBox="0 0 24 24"><path d="M12 2v20M2 12h20m-13-7 3-3 3 3m-6 14 3 3 3-3M5 9l-3 3 3 3m14-6 3 3-3 3"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+    <symbol id="i-timer" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/></symbol>
+    <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M3.7 18a10 10 0 1 1 16.6 0zM6 12l2 .5m1-6 .8 2M15 6l-.8 2m4.3 4-2 .5M12 15l4-6"/><circle cx="12" cy="15" r="1.2"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="3"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m7 4 12 8-12 8z"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m5 5 14 14m0-14L5 19"/></symbol>
+  </svg>
+  <header class="masthead">
+    <div class="mast-inner wrap">
+      <div class="brand" aria-label="SeeMore">SeeMore<span aria-hidden="true"></span></div>
+      <span class="brand-tag">Setup app</span>
+      <div class="connection" id="connection" role="status"><i class="status-dot"></i><span id="connection-label">Checking link</span></div>
+      <span class="stripes" aria-hidden="true"><i></i><i></i><i></i></span>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="page-heading">
+      <h1>Camera console<span class="heading-period" aria-hidden="true">.</span></h1>
+      <div class="radio-settings">
+        <div class="radio-detail" id="radio-detail" hidden><span id="usb-port"></span><span class="radio-strength" id="radio-strength" hidden><svg class="icon"><use href="#i-signal"/></svg><span id="radio-value"></span></span></div>
+        <button type="button" id="encryption-toggle" class="encryption-toggle" role="switch" aria-checked="false" aria-labelledby="encryption-label" aria-describedby="encryption-status" disabled>
+          <span><strong id="encryption-label">Encrypt LoRa traffic</strong><small id="encryption-status" aria-live="polite">Checking camera status</small></span>
+          <i class="switch-track" aria-hidden="true"></i>
+        </button>
+      </div>
+    </div>
+    <div class="workspace">
+      <section class="panel view-panel" aria-labelledby="view-heading">
+        <div class="panel-head">
+          <div class="section-title"><svg class="icon"><use href="#i-view"/></svg><h2 id="view-heading">Camera view</h2></div>
+          <div class="lens-switch" role="group" aria-label="Select camera lens">
+            <button type="button" data-lens="wide" aria-pressed="true">Wide</button>
+            <button type="button" data-lens="tele" aria-pressed="false">Telephoto</button>
+          </div>
+        </div>
+        <div class="monitor" id="monitor" data-direction="">
+          <img id="frame" alt="Most recently received camera frame" hidden>
+          <div class="matte" aria-hidden="true"></div>
+          <div class="frame-corners" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+          <div id="target-plane" class="target-plane" role="group" aria-label="Gauge selection area" aria-describedby="target-instructions target-key-help" hidden><div id="target-box" class="target-box" hidden></div></div>
+          <div class="frame-tag" id="frame-tag" hidden></div>
+          <div class="empty-state" id="empty-state">
+            <div class="camera-target"><svg class="icon"><use href="#i-camera"/></svg></div>
+            <strong id="empty-title">Waiting for first frame</strong>
+            <span id="empty-detail">Checking camera connection…</span>
+          </div>
+          <div class="direction-overlay" aria-hidden="true">
+            <div data-arrow="up"><svg><use href="#i-arrow"/></svg></div>
+            <div data-arrow="right"><svg><use href="#i-arrow"/></svg></div>
+            <div data-arrow="down"><svg><use href="#i-arrow"/></svg></div>
+            <div data-arrow="left"><svg><use href="#i-arrow"/></svg></div>
+          </div>
+          <div class="move-indicator" id="move-indicator" hidden></div>
+        </div>
+        <div id="target-tools" class="target-tools" hidden>
+          <div><strong>Select gauge</strong><p id="target-instructions">Drag a box around the dial or use the full frame.</p><p class="sr-only" id="target-key-help">Use arrow keys to move the box. Hold Shift and use the arrows to resize it. Press Enter to save, or Escape to cancel.</p><span class="sr-only" id="target-key-status" aria-live="polite"></span></div>
+          <div class="target-buttons">
+            <button type="button" id="target-full">Use full frame</button>
+            <button type="button" id="target-save" class="primary" disabled>Save selection</button>
+            <button type="button" id="target-cancel">Cancel</button>
+          </div>
+        </div>
+        <div class="capture-strip">
+          <div class="capture-info"><svg class="icon"><use href="#i-timer"/></svg><span>Last frame</span> <time id="frame-time">—</time></div>
+          <button type="button" class="preview-button" id="live-toggle" aria-pressed="true" disabled><svg class="icon"><use id="live-icon" href="#i-pause"/></svg><span id="live-label">Pause updates</span></button>
+        </div>
+        <div class="transport-line" id="transport-line" role="status"><span class="status-tick"></span><span id="transport-text">Checking camera connection…</span></div>
+      </section>
+      <aside class="panel motion-panel" aria-labelledby="motion-heading">
+        <div class="panel-head"><div class="section-title"><svg class="icon"><use href="#i-move"/></svg><h2 id="motion-heading">Pan &amp; tilt</h2></div></div>
+        <div class="motion-body">
+          <div class="pad-field">
+            <div class="pad">
+              <button type="button" data-dir="up" aria-label="Tilt up" title="Tilt up" disabled><svg class="icon"><use href="#i-arrow"/></svg></button>
+              <button type="button" data-dir="left" aria-label="Pan left" title="Pan left" disabled><svg class="icon"><use href="#i-arrow"/></svg></button>
+              <button type="button" class="stop" id="stop" aria-label="Stop motion" disabled><i></i>Stop</button>
+              <button type="button" data-dir="right" aria-label="Pan right" title="Pan right" disabled><svg class="icon"><use href="#i-arrow"/></svg></button>
+              <button type="button" data-dir="down" aria-label="Tilt down" title="Tilt down" disabled><svg class="icon"><use href="#i-arrow"/></svg></button>
+            </div>
+          </div>
+          <div class="step-row"><span class="micro-label" id="step-title">Step size</span>
+            <div class="step-switch" role="group" aria-labelledby="step-title">
+              <button type="button" data-step="1" aria-pressed="false">1°</button>
+              <button type="button" data-step="5" aria-pressed="true">5°</button>
+              <button type="button" data-step="10" aria-pressed="false">10°</button>
+            </div>
+          </div>
+        </div>
+        <div class="angles">
+          <div><span class="micro-label">Pan</span><strong id="pan-angle">—</strong></div>
+          <div><span class="micro-label">Tilt</span><strong id="tilt-angle">—</strong></div>
+        </div>
+      </aside>
+      <section class="panel gauge-panel" aria-labelledby="gauge-heading">
+        <div class="gauge-name"><span class="gauge-icon"><svg class="icon"><use href="#i-gauge"/></svg></span><div><h2 id="gauge-heading">Gauge reading</h2><p id="reading-status">Waiting for a reading</p></div></div>
+        <div class="gauge-controls">
+          <button type="button" id="target-open" class="target-trigger" disabled><svg class="icon"><use href="#i-view"/></svg><span id="target-label">Select gauge</span></button>
+          <button type="button" id="target-clear" class="scale-button" hidden>Clear</button>
+          <button type="button" id="scale-open" class="scale-button" hidden>Set gauge scale</button>
+        </div>
+        <div class="reading-data"><output id="reading-value" aria-live="polite">—</output><span id="reading-unit"></span></div>
+      </section>
+    </div>
+    <div class="notice" id="notice" role="alert" hidden></div>
+  </main>
+  <dialog id="scale-dialog" aria-labelledby="scale-title">
+    <form id="scale-form">
+      <div class="dialog-head"><h2 id="scale-title">Gauge scale</h2><button type="button" class="close" id="scale-close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
+      <p id="scale-help">Center one gauge in the telephoto frame and enter the values printed on its scale.</p>
+      <div class="fields">
+        <label>Minimum<input name="minimum" type="number" required step="any"></label>
+        <label>Maximum<input name="maximum" type="number" required step="any"></label>
+        <label>Unit<input name="unit" type="text" required maxlength="24" placeholder="e.g. psi"></label>
+      </div>
+      <p id="scale-error" class="form-error" role="alert" hidden></p>
+      <button class="save" type="submit">Save gauge scale</button>
+    </form>
+  </dialog>
+</body>
+</html>

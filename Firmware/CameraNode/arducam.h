@@ -1,0 +1,134 @@
+// Minimal Arducam Mega (SPI) driver on its own SPI port.
+// The Heltec LoRa driver owns the global SPI object, so the cameras can't use it
+// (the stock Arducam_Mega library is hard-wired to it).
+#pragma once
+#include <Arduino.h>
+#include <SPI.h>
+
+class ArducamMega {
+ public:
+  ArducamMega(SPIClass &spi, int cs) : spi_(spi), cs_(cs) {}
+
+  // Returns the sensor ID (0x81..0x87), or 0 if nothing answers.
+  uint8_t begin() {
+    pinMode(cs_, OUTPUT);
+    digitalWrite(cs_, HIGH);
+    write(0x07, 0x40);                 // reset
+    delay(10);
+    if (!waitIdle(2500)) return 0;
+    id_ = read(0x40);
+    if (id_ < 0x81 || id_ > 0x87) return id_ = 0;
+    waitIdle(100);
+    write(0x0A, 0x78);
+    waitIdle(100);
+    return id_;
+  }
+
+  bool ok() const { return id_ != 0; }
+
+  // Raw register read, for wiring checks
+  uint8_t peek(uint8_t addr) { return read(addr); }
+
+  // Takes a JPEG into the camera's FIFO and returns its length (0 on failure).
+  uint32_t captureToFifo(const char *res, uint32_t timeoutMs = 5000) {
+    if (!id_) return 0;
+    uint8_t code = resCode(res);
+    int shots = 1;
+    if (code != curRes_) {
+      write(0x20, 0x01);               // JPEG
+      waitIdle(100);
+      write(0x21, code);
+      waitIdle(100);
+      curRes_ = code;
+      shots = 2;                       // first frame after a size change can be stale
+    }
+    uint32_t len = 0;
+    for (int i = 0; i < shots; i++) {
+      write(0x04, 0x01);               // clear FIFO flag
+      write(0x04, 0x02);               // start capture
+      uint32_t t0 = millis();
+      while (!(read(0x44) & 0x04)) {
+        if (millis() - t0 > timeoutMs) return 0;
+        delay(2);
+      }
+      len = read(0x45) | (read(0x46) << 8) | ((uint32_t)read(0x47) << 16);
+    }
+    firstBurst_ = true;
+    return len;
+  }
+
+  // Captures a JPEG. Returns its length (0 on failure). jpegOk is true if it starts with FF D8.
+  uint32_t capture(const char *res, bool &jpegOk, uint32_t timeoutMs = 5000) {
+    jpegOk = false;
+    uint32_t len = captureToFifo(res, timeoutMs);
+    if (len >= 2) {
+      uint8_t h[2];
+      readFifo(h, 2);
+      jpegOk = h[0] == 0xFF && h[1] == 0xD8;
+    }
+    return len;
+  }
+
+  // Reads the next n bytes of the captured image, in bursts of up to 255 bytes like Arducam's
+  // own library. FIFO_SPI_HZ: drop to 4000000 if long reads come back corrupted.
+  static const uint32_t FIFO_SPI_HZ = 8000000;
+  void readFifo(uint8_t *buf, size_t n) {
+    static uint8_t zeros[255];
+    while (n) {
+      size_t k = n > 255 ? 255 : n;
+      spi_.beginTransaction(SPISettings(FIFO_SPI_HZ, MSBFIRST, SPI_MODE0));
+      digitalWrite(cs_, LOW);
+      spi_.transfer(0x3C);
+      if (firstBurst_) { spi_.transfer(0); firstBurst_ = false; }   // dummy byte, first burst only
+      spi_.transferBytes(zeros, buf, k);
+      digitalWrite(cs_, HIGH);
+      spi_.endTransaction();
+      buf += k;
+      n -= k;
+    }
+  }
+
+ private:
+  SPIClass &spi_;
+  int cs_;
+  uint8_t id_ = 0, curRes_ = 0xFF;
+  bool firstBurst_ = true;
+
+  uint8_t resCode(const char *r) {
+    bool legacy = id_ <= 0x84;
+    struct { const char *n; uint8_t now, old; } t[] = {
+      {"QVGA", 0x03, 0x01}, {"VGA", 0x05, 0x02}, {"SVGA", 0x06, 0x02}, {"HD", 0x08, 0x04},
+      {"UXGA", 0x0A, 0x06}, {"FHD", 0x0B, 0x07}, {"QXGA", 0x0C, 0x08}, {"5MP", 0x0D, 0x09}};
+    for (auto &e : t)
+      if (!strcmp(r, e.n)) return legacy ? e.old : e.now;
+    return legacy ? 0x02 : 0x05;       // VGA
+  }
+
+  void select() { spi_.beginTransaction(SPISettings(4000000, MSBFIRST, SPI_MODE0)); digitalWrite(cs_, LOW); }
+  void deselect() { digitalWrite(cs_, HIGH); spi_.endTransaction(); }
+
+  void write(uint8_t addr, uint8_t val) {
+    select();
+    spi_.transfer(addr | 0x80);
+    spi_.transfer(val);
+    deselect();
+  }
+
+  uint8_t read(uint8_t addr) {
+    select();
+    spi_.transfer(addr & 0x7F);
+    spi_.transfer(0);
+    uint8_t v = spi_.transfer(0);
+    deselect();
+    return v;
+  }
+
+  bool waitIdle(uint32_t ms) {
+    uint32_t t0 = millis();
+    while ((read(0x44) & 0x03) != 0x02) {
+      if (millis() - t0 > ms) return false;
+      delay(2);
+    }
+    return true;
+  }
+};

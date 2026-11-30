@@ -1,0 +1,1 @@
+default_fqbn: Heltec-esp32:esp32:heltec_wifi_lora_32_V4_R8:PSRAM=opi,USBMode=hwcdc,CDCOnBoot=default,UploadMode=default,UploadSpeed=921600,LORAWAN_REGION=3
