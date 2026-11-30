@@ -26,6 +26,8 @@ python Firmware/tools/setup_firmware.py upload camera --port COM6
 
 Each upload builds the selected sketch and programs the specified board with full-chip erase disabled. If a port changes after a reset, identify it again by connecting one board at a time. Leave the name labels on the boards so the same roles are easy to identify during pairing.
 
+On Ubuntu, if an upload or pairing command reports **Permission denied**, run `ls -l /dev/ttyACM0` with your actual device. If the port belongs to the `dialout` group, run `sudo usermod -aG dialout "$USER"`, then sign out and back in before retrying.
+
 ## 3. Pair the radios over USB
 
 Connect **both** boards to the same computer with USB data cables. During USB setup, disconnect any separate 5 V feed to the Heltec board's `5V` header. The camera bench rig uses a separate motor supply with a common ground. The uploader and Serial Monitor must have released both ports.

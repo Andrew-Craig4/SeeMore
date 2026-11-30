@@ -13,6 +13,8 @@ python setup-app/launch.py --serial COM4
 
 Replace `COM4` with your base station port. If both Heltecs are connected and you cannot tell them apart, compare the list with just the base plugged in. Close Arduino Serial Monitor or any other app holding that port. Power the camera head separately for the demo and keep the motor supply connected.
 
+On Ubuntu, the foreground launcher needs permission to open the serial port. See the [USB access instructions](../Firmware/README.md#2-upload-each-role) if the app reports **Permission denied**. The Jetson service installer grants serial access to the service automatically.
+
 Open the [camera console](http://127.0.0.1:8765/). **Node online** means the camera answered over the radio. An advancing **Last frame** time confirms image transfer. **Ctrl+C** in the terminal stops the app.
 
 ## Pair the radios and switch encryption
