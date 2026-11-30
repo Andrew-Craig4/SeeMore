@@ -1,0 +1,164 @@
+"""
+Compress a gauge photo to a tiny image (default: 2 KB) that still shows the needle.
+
+Steps:
+  1. Crop: camera mode (default) takes the centered square of the zoomed-in frame;
+     or crop around a box you give
+  2. Remove the background: everything outside the circle/ellipse becomes flat gray
+  3. Grayscale (color carries no reading information)
+  4. Try sizes from large to small, and for each the highest quality that fits
+     the byte budget (WebP, then JPEG). Keep the largest image that fits.
+
+Usage (from gauge_project):
+    py compress_gauge.py photo.jpg                      # camera mode: centered square of the photo
+    py compress_gauge.py photo.jpg --budget 2048 --out small.webp
+    py compress_gauge.py photo.jpg --box 305 95 830 610 # crop around x1 y1 x2 y2
+    py compress_gauge.py photo.jpg --find               # crop around the gauge YOLO finds
+    py compress_gauge.py photo.jpg --color              # keep color
+
+On the camera module (needs only OpenCV + NumPy, no YOLO):
+    from compress_gauge import compress_gauge
+    data, info = compress_gauge(frame)        # data = bytes to transmit (<= 2048)
+On the Jetson:
+    frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+SIZES = [320, 288, 256, 240, 224, 208, 192, 176, 160, 144, 128, 112, 96, 80, 64]
+MIN_QUALITY = {"webp": 15, "jpg": 20}
+BG = 128   # flat background value
+
+
+def prepare(img, box=None, margin=0.04, gray=True, remove_bg=True, contrast=False):
+    """
+    Crop, flatten the background, grayscale. Returns (image, (ox, oy)).
+
+    box=None  -> camera mode: the camera has already zoomed in on the gauge, so
+                 take the centered square of the frame and keep the circle inside it.
+                 This is what the camera module runs, and what the training data
+                 is built with, so both look the same.
+    box given -> crop around that box and keep the ellipse inside it.
+    """
+    h, w = img.shape[:2]
+    if box is None:
+        side = min(w, h)
+        x1, y1 = (w - side) / 2, (h - side) / 2
+        box = (x1, y1, x1 + side, y1 + side)
+        margin = 0.0
+    x1, y1, x2, y2 = map(float, box)
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    half = max(x2 - x1, y2 - y1) * (0.5 + margin)
+    ox, oy = int(round(cx - half)), int(round(cy - half))
+    side = int(round(2 * half))
+    # pad so the square crop can extend past the image edge
+    pad = max(0, -ox, -oy, ox + side - w, oy + side - h)
+    src = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(BG, BG, BG))
+    crop = src[oy + pad: oy + pad + side, ox + pad: ox + pad + side].copy()
+
+    if gray:
+        crop = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        if contrast:
+            crop = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4)).apply(crop)
+
+    if remove_bg:
+        mask = np.zeros(crop.shape[:2], np.uint8)
+        center = (int(cx - ox), int(cy - oy))
+        axes = (int((x2 - x1) / 2), int((y2 - y1) / 2))
+        cv2.ellipse(mask, center, axes, 0, 0, 360, 255, -1)
+        mask = cv2.GaussianBlur(mask, (0, 0), max(side / 200, 1))   # soft edge compresses better
+        a = mask.astype(np.float32) / 255
+        if crop.ndim == 3:
+            a = a[..., None]
+        crop = (crop * a + BG * (1 - a)).astype(np.uint8)
+    return crop, (ox, oy)
+
+
+def _encode(img, fmt, q):
+    if fmt == "webp":
+        ok, buf = cv2.imencode(".webp", img, [cv2.IMWRITE_WEBP_QUALITY, q])
+    else:
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q, cv2.IMWRITE_JPEG_OPTIMIZE, 1])
+    return buf.tobytes() if ok else None
+
+
+def fit_budget(img, budget, formats=("webp", "jpg"), start=0):
+    """Largest size (then highest quality) that fits within `budget` bytes.
+    `start` = index in SIZES to begin at (speeds up batches of similar images)."""
+    for size in SIZES[start:]:
+        if size > max(img.shape[:2]):
+            continue
+        small = cv2.resize(img, (size, size), interpolation=cv2.INTER_AREA)
+        best = None
+        for fmt in formats:
+            lo, hi, found = MIN_QUALITY[fmt], 95, None
+            while lo <= hi:                      # binary search on quality
+                q = (lo + hi) // 2
+                data = _encode(small, fmt, q)
+                if data and len(data) <= budget:
+                    found, lo = (data, q), q + 1
+                else:
+                    hi = q - 1
+            if found and (best is None or found[1] > best[2]):
+                best = (found[0], fmt, found[1])
+        if best:
+            return best[0], {"size": size, "format": best[1], "quality": best[2], "bytes": len(best[0])}
+    return None, None
+
+
+def compress_gauge(img, box=None, budget=2048, gray=True, remove_bg=True):
+    crop, (ox, oy) = prepare(img, box, gray=gray, remove_bg=remove_bg)
+    data, info = fit_budget(crop, budget)
+    if data is None:
+        return None, None
+    info.update(offset=(ox, oy), scale=info["size"] / crop.shape[0])
+    return data, info
+
+
+def find_box(img):
+    """Gauge box from the newest trained YOLO model (highest confidence)."""
+    from ultralytics import YOLO
+    found = sorted(Path("runs/pose").glob("*/weights/best.pt"), key=lambda p: p.stat().st_mtime)
+    if not found:
+        return None
+    res = YOLO(str(found[-1]))(img, verbose=False)[0]
+    if len(res.boxes) == 0:
+        return None
+    i = int(res.boxes.conf.argmax())
+    return tuple(res.boxes.xyxy[i].tolist())
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("image")
+    ap.add_argument("--budget", type=int, default=2048, help="max bytes (default 2048)")
+    ap.add_argument("--box", nargs=4, type=float, metavar=("X1", "Y1", "X2", "Y2"))
+    ap.add_argument("--find", action="store_true", help="crop around the gauge your YOLO model finds")
+    ap.add_argument("--color", action="store_true", help="keep color")
+    ap.add_argument("--keep-bg", action="store_true", help="don't flatten the background")
+    ap.add_argument("--out", default=None, help="output file (extension set automatically)")
+    a = ap.parse_args()
+
+    img = cv2.imdecode(np.fromfile(a.image, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        sys.exit(f"Could not open {a.image}")
+    box = tuple(a.box) if a.box else (find_box(img) if a.find else None)
+    if a.find and box is None:
+        print("No gauge found - using camera mode (centered square).")
+
+    data, info = compress_gauge(img, box, a.budget, gray=not a.color, remove_bg=not a.keep_bg)
+    if data is None:
+        sys.exit(f"Can't fit within {a.budget} bytes even at {SIZES[-1]}px.")
+    out = Path(a.out or Path(a.image).stem + "_small").with_suffix("." + info["format"])
+    out.write_bytes(data)
+    print(f"Saved {out}: {info['bytes']} bytes, {info['size']}x{info['size']} px, "
+          f"{info['format'].upper()} quality {info['quality']}")
+
+
+if __name__ == "__main__":
+    main()
