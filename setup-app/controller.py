@@ -218,7 +218,8 @@ class Controller:
             stopping = self._wait and self._wait["cmd"] == "stop"
             if self._queue or stopping or self._move_id is not None or self._s["busy"] is not False:
                 raise RuntimeError("Wait for the current movement to finish.")
-            self._queue = {"cmd": "jog", "pan": pan} if pan else {"cmd": "jog", "tilt": tilt}
+            # The mounted head tilts up on a negative motor step. The UI uses positive for up.
+            self._queue = {"cmd": "jog", "pan": pan} if pan else {"cmd": "jog", "tilt": -tilt}
             self._motion_serial += 1
             self._s.update(queued="jog", motion_direction={"pan": pan, "tilt": tilt},
                            last_motion=self._motion_serial, message="Jog queued for the next radio opening.")
