@@ -82,15 +82,17 @@ class ArducamMega {
   }
 
   // Reads the next n bytes of the captured image, in bursts of up to 255 bytes like Arducam's
-  // own library. FIFO_SPI_HZ: drop to 4000000 if long reads come back corrupted.
-  static const uint32_t FIFO_SPI_HZ = 8000000;
+  // own library. fifoHz: drop to 4000000 if long reads come back corrupted.
+  uint32_t fifoHz = 8000000;           // image reads
+  uint32_t regHz = 4000000;            // register reads/writes
+  void invalidate() { curRes_ = 0xFF; }   // force format/resolution to be sent on the next capture
   void readFifo(uint8_t *buf, size_t n) {
     // The ESP32 SPI HAL uses 32-bit buffer accesses. Keep intermediate
     // destinations aligned and allow a full word read at the end of zeros.
     alignas(4) static const uint8_t zeros[252] = {};
     while (n) {
       size_t k = n > sizeof(zeros) ? sizeof(zeros) : n;
-      spi_.beginTransaction(SPISettings(FIFO_SPI_HZ, MSBFIRST, SPI_MODE0));
+      spi_.beginTransaction(SPISettings(fifoHz, MSBFIRST, SPI_MODE0));
       digitalWrite(cs_, LOW);
       spi_.transfer(0x3C);
       if (firstBurst_) { spi_.transfer(0); firstBurst_ = false; }   // dummy byte, first burst only
@@ -118,7 +120,7 @@ class ArducamMega {
     return legacy ? 0x02 : 0x05;       // VGA
   }
 
-  void select() { spi_.beginTransaction(SPISettings(4000000, MSBFIRST, SPI_MODE0)); digitalWrite(cs_, LOW); }
+  void select() { spi_.beginTransaction(SPISettings(regHz, MSBFIRST, SPI_MODE0)); digitalWrite(cs_, LOW); }
   void deselect() { digitalWrite(cs_, HIGH); spi_.endTransaction(); }
 
   void write(uint8_t addr, uint8_t val) {

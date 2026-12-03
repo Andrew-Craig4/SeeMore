@@ -16,6 +16,7 @@
 #include "pins.h"
 #include "camprobe.h"
 #include "imgpipe.h"
+#include "camdiag.h"
 
 #define RF_FREQUENCY               915000000
 #define TX_OUTPUT_POWER            14
@@ -247,6 +248,7 @@ void takeImage(int id, JsonDocument &in) {
     t0 = millis();
     cam.readFifo(jpg, full);
     tRead = millis() - t0;
+    diag::printJpeg(name, jpg, full);
     if (jpg[0] != 0xFF || jpg[1] != 0xD8) { free(jpg); fail = "bad jpeg from camera"; continue; }
     r = img::cropToJpeg(jpg, full, rq, img_.buf, IMG_MAX, nowMs);
     free(jpg);
@@ -479,7 +481,7 @@ void setup() {
 void loop() {
   Radio.IrqProcess();
   char unused[SeeMoreSecure::MaxPlain + 1];
-  provision.poll(secureLink, "camera", unused, sizeof unused);
+  if (provision.poll(secureLink, "camera", unused, sizeof unused)) diag::command(unused);   // USB "diag ..." lines
   updateSession();
   processReceived();
 
