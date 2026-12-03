@@ -54,7 +54,7 @@
           <img id="frame" alt="Most recently received camera frame" hidden>
           <div class="matte" aria-hidden="true"></div>
           <div class="frame-corners" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
-          <div id="target-plane" class="target-plane" role="group" aria-label="Gauge selection area" aria-describedby="target-instructions target-key-help" hidden><div id="target-box" class="target-box" hidden></div></div>
+          <div id="target-plane" class="target-plane" role="group" aria-label="Detected gauges in the frame" hidden></div>
           <div class="frame-tag" id="frame-tag" hidden></div>
           <div class="empty-state" id="empty-state">
             <div class="camera-target"><svg class="icon"><use href="#i-camera"/></svg></div>
@@ -69,13 +69,10 @@
           </div>
           <div class="move-indicator" id="move-indicator" hidden></div>
         </div>
-        <div id="target-tools" class="target-tools" hidden>
-          <div><strong>Select gauge</strong><p id="target-instructions">Drag a box around the dial or use the full frame.</p><p class="sr-only" id="target-key-help">Use arrow keys to move the box. Hold Shift and use the arrows to resize it. Press Enter to save, or Escape to cancel.</p><span class="sr-only" id="target-key-status" aria-live="polite"></span></div>
-          <div class="target-buttons">
-            <button type="button" id="target-full">Use full frame</button>
-            <button type="button" id="target-save" class="primary" disabled>Save selection</button>
-            <button type="button" id="target-cancel">Cancel</button>
-          </div>
+        <div class="detection-strip">
+          <svg class="icon" aria-hidden="true"><use href="#i-view"/></svg>
+          <p id="detection-status" role="status">Waiting for the camera</p>
+          <div id="gauge-options" class="gauge-options" role="group" aria-label="Choose a detected gauge" hidden></div>
         </div>
         <div class="capture-strip">
           <div class="capture-info"><svg class="icon"><use href="#i-timer"/></svg><span>Last frame</span> <time id="frame-time">—</time></div>
@@ -109,28 +106,43 @@
         </div>
       </aside>
       <section class="panel gauge-panel" aria-labelledby="gauge-heading">
-        <div class="gauge-name"><span class="gauge-icon"><svg class="icon"><use href="#i-gauge"/></svg></span><div><h2 id="gauge-heading">Gauge reading</h2><p id="reading-status">Waiting for a reading</p></div></div>
-        <div class="gauge-controls">
-          <button type="button" id="target-open" class="target-trigger" disabled><svg class="icon"><use href="#i-view"/></svg><span id="target-label">Select gauge</span></button>
-          <button type="button" id="target-clear" class="scale-button" hidden>Clear</button>
-          <button type="button" id="scale-open" class="scale-button" hidden>Set gauge scale</button>
-        </div>
+        <div class="gauge-name"><span class="gauge-icon"><svg class="icon"><use href="#i-gauge"/></svg></span><div><h2 id="gauge-heading">Gauge reading</h2><p id="reading-status">Waiting for a reading</p><p id="crop-info" hidden></p></div></div>
         <div class="reading-data"><output id="reading-value" aria-live="polite">—</output><span id="reading-unit"></span></div>
+        <div class="gauge-controls">
+          <button type="button" id="scale-open" class="gauge-choice" hidden>Set scale &amp; save</button>
+          <button type="button" id="target-clear" class="scale-button" hidden>Deselect</button>
+        </div>
+        <div class="profile-row">
+          <label for="saved-gauges">Saved gauges</label>
+          <select id="saved-gauges" disabled><option value="">No saved gauges</option></select>
+          <button type="button" id="profile-use" class="gauge-choice" disabled>Use gauge</button>
+          <button type="button" id="profile-delete" class="scale-button" disabled>Delete…</button>
+          <p id="profile-error" class="form-error" role="alert" hidden></p>
+        </div>
       </section>
     </div>
     <div class="notice" id="notice" role="alert" hidden></div>
   </main>
   <dialog id="scale-dialog" aria-labelledby="scale-title">
     <form id="scale-form">
-      <div class="dialog-head"><h2 id="scale-title">Gauge scale</h2><button type="button" class="close" id="scale-close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
-      <p id="scale-help">Center one gauge in the telephoto frame and enter the values printed on its scale.</p>
+      <div class="dialog-head"><h2 id="scale-title">Save gauge</h2><button type="button" class="close" id="scale-close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
+      <p>Enter the values at the two ends of the dial. For a scale that drops from 100 to 0, enter 100 on the left and 0 on the right.</p>
       <div class="fields">
-        <label>Minimum<input name="minimum" type="number" required step="any"></label>
-        <label>Maximum<input name="maximum" type="number" required step="any"></label>
+        <label class="full-field">Gauge name<input name="profileName" type="text" maxlength="80" placeholder="e.g. Compressor pressure"></label>
+        <label>Left endpoint<input name="minimum" type="number" required step="any"></label>
+        <label>Right endpoint<input name="maximum" type="number" required step="any"></label>
         <label>Unit<input name="unit" type="text" required maxlength="24" placeholder="e.g. psi"></label>
       </div>
       <p id="scale-error" class="form-error" role="alert" hidden></p>
-      <button class="save" type="submit">Save gauge scale</button>
+      <button class="save" type="submit">Save gauge</button>
+    </form>
+  </dialog>
+  <dialog id="delete-dialog" aria-labelledby="delete-title">
+    <form id="delete-form">
+      <h2 id="delete-title">Delete saved gauge?</h2>
+      <p id="delete-detail"></p>
+      <p id="delete-error" class="form-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button type="button" class="gauge-choice" id="delete-cancel" autofocus>Cancel</button><button type="submit" class="save">Delete gauge</button></div>
     </form>
   </dialog>
 </body>

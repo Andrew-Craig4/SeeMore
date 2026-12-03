@@ -1,0 +1,6 @@
+# CPU dependencies for the bundled telephoto checkpoint.
+ultralytics==8.4.190
+torch==2.6.0
+torchvision==0.21.0
+numpy==1.26.4
+opencv-python==4.11.0.86

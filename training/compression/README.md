@@ -2,10 +2,13 @@
 
 Use **telephoto** to prepare images for the gauge reader. The team’s firmware takes a color JPEG from the camera and produces the grayscale JPEG that travels over LoRa. This export runs the same `img::cropToJpeg` function and JPEGDEC 1.8.5 on your computer. You can run it with the demo stopped and both radios unplugged.
 
-| App lens | Camera input | Received frame | JPEG quality |
+| App lens | Reference input for the exporter | Received frame | JPEG quality |
 | --- | --- | --- | --- |
 | Telephoto (`tele`) | 640 × 480 JPEG | 288 × 216 grayscale | 45 |
 | Wide-angle (`wide`) | 640 × 480 JPEG | 240 × 180 grayscale | 40 |
+| Selected gauge (either lens, `--gauge-detail`) | 640 × 480 JPEG | 320 × 240 grayscale | 75 |
+
+The bench camera has also returned 1600 × 1200 originals when asked for VGA. The native codec accepts original baseline JPEGs of either size. Use actual received JPEGs for the closest match to a field capture.
 
 ## Convert photos
 
@@ -30,16 +33,26 @@ python -m pip install Pillow
 python training/compression/export_frames.py gauge-photos tele-training --lens tele --prepare-vga
 ```
 
-## Train on the same view as the reader
+## Prepare detector and reader examples
 
-The app sends a full telephoto frame to the reader when the whole gauge image is selected. If the operator draws a smaller rectangle, the Jetson decodes that received frame, crops the rectangle and re-encodes it at JPEG quality 95. Use `--region` to apply the app’s own crop function. The four numbers are **left, top, width, height**, measured as fractions of the received frame. This example uses its centered half. Use this option for images with the same gauge placement, or process them individually with their own rectangles.
+For the **detector**, keep the whole received wide or telephoto JPEG and annotate every visible dial. The live app searches the entire preview for gauge boxes. Preserve the scene around each dial when evaluating whether it can find multiple gauges.
+
+For the **calibrated reader**, retain the original radio JPEG and mark the needle pivot, tip, and left and right scale endpoints. When starting from a camera original, add `--gauge-detail` to the exporter command to reproduce the selected-gauge settings. To compare the older cropped representation, pass the pixel edges of a labeled dial to the team's separate compressor. This example selects a dial in the bundled telephoto fixture.
+
+```sh
+python MLGaugeReader/compress_gauge training/compression/examples/expected-tele.jpg --box 44 11 245 201 --out selected-dial.webp
+```
+
+The compressor applies a square crop with a margin, masks the area outside the dial and chooses WebP or JPEG to fit its 2,048-byte default budget. Use the output name and actual extension it prints. A small dial can fall below the compressor's minimum 64-pixel candidate size.
+
+### Reproduce legacy rectangular crops
+
+The exporter's `--region` option reproduces the older rectangular crop of a telephoto JPEG, encoded at JPEG quality 95. It remains available for existing datasets. The four normalized values are **left, top, width, height**. This example crops the centered half from each image.
 
 ```sh
 python -m pip install opencv-python-headless
 python training/compression/export_frames.py original-camera-jpegs tele-crops --lens tele --region 0.25 0.25 0.5 0.5
 ```
-
-Use the output JPEGs as the training images. The current reader predicts the needle pivot, needle tip, minimum-scale mark and maximum-scale mark, in that order. Its OpenCV loader can read the grayscale JPEGs directly as three equal color channels.
 
 Keep photos from the same physical gauge and capture session together when you split training and validation data. Normalized box and keypoint coordinates carry over from a native VGA image to a whole-frame preview. If you pad, rotate or crop a photo, apply the same geometry to its labels or annotate the output JPEGs. Each output folder includes a `manifest.jsonl` with the source-to-output geometry. The exporter produces images for training. Labels and model weights come from your dataset.
 
@@ -47,7 +60,7 @@ Keep photos from the same physical gauge and capture session together when you s
 
 For both app profiles JPEGDEC half-decodes the VGA JPEG to grayscale at 320 × 240. The firmware averages the integer pixel bins for the final resize and uses its baseline, single-channel JPEG encoder. File size depends on scene detail. The camera reserves 32 KiB per encoded frame. Radio encryption, packet retries and USB transfer preserve the bytes of a successfully received image.
 
-The vision team also has a separate `MLGaugeReader/compress_gauge` experiment. It crops around the gauge, masks the background and tries WebP or JPEG to meet a byte budget. Use this firmware exporter for the setup app’s current radio images.
+The host’s selected-dial compression is a second step after radio delivery. It does not change preview sizes, packet counts or radio airtime.
 
 The `examples` folder includes `expected-wide.jpg` and `expected-tele.jpg`. Each came from an independent desktop harness calling the firmware function with the same synthetic input and scalar JPEGDEC 1.8.5. Use these files to compare output from a new build. A comparison against the ESP32 itself requires the same original camera JPEG and its corresponding transmitted frame.
 

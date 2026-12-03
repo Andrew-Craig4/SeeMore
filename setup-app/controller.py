@@ -10,10 +10,14 @@ import threading
 import time
 
 import serial
-from preview_profiles import PREVIEWS
+from preview_profiles import GAUGE_DETAIL, PREVIEWS
+from preview_quality import PreviewExposure
 
 
 MAX_LINE = 65536  # The node returns up to 32 KiB of JPEG, base64-encoded.
+# The bench wide camera loses exposure when the next capture follows the
+# previous radio exchange too closely. Count from receipt of the last reply.
+WIDE_CAPTURE_REST = 1.4
 RADIO_METRICS = re.compile(r"\(rssi (-?\d+), snr (-?\d+)\)")
 MODE_REPLY = re.compile(r"!SM MODE (ON|OFF) (READY|WAIT)")
 
@@ -42,8 +46,15 @@ class Controller:
 
     def _clear_frame(self):
         self._jpeg = None
+        self._exposure = PreviewExposure()
         self._s.update(frame_version=self._frame_version, frame_camera=None,
-                       frame_time=None, frame_pose=None, frame_motion=None, frame_info=None)
+                       frame_time=None, frame_pose=None, frame_motion=None, frame_info=None,
+                       frame_gain=1.0, frame_luma=None, preview_issue=None, preview_reject_streak=0)
+
+    def _reject_preview(self, reason):
+        self._s["preview_reject_streak"] += 1
+        self._s["preview_rejected"] += 1
+        self._s.update(preview_issue=reason, message=reason + " Waiting for a usable image.")
 
     def _reset(self, port, message):
         if self._s.get("connected"):
@@ -56,13 +67,15 @@ class Controller:
         self._mode_check_required = False
         self._move_id = None
         self._last_image = None
+        self._gauge_detail = False
+        self._detail_too_large = False
         self._last_contact = 0
         self._probe_motion_at = 0
         self._need_status = True
         self._next_send = 0
         self._next_status = 0
         self._next_image = 0
-        self._s.update(port=port, connected=False, online=False, pan=None, tilt=None,
+        self._s.update(port=port, connected=False, online=False, preview_rejected=0, pan=None, tilt=None,
                        busy=None, cameras={"wide": None, "tele": None}, queued=None,
                        phase="connecting" if port else "disconnected", message=message,
                        motion_direction=None, last_motion=self._motion_serial, limits=None,
@@ -110,12 +123,20 @@ class Controller:
         with self._lock:
             if camera != self._s["camera"]:
                 self._s["camera"] = camera
+                self._gauge_detail = False
                 self._last_image = None
                 self._clear_frame()
                 if self._wait and self._wait["cmd"] == "img":
                     self._wait["discard"] = True
                 self._next_image = 0
                 self._wake.set()
+
+    def set_gauge_detail(self, enabled):
+        """Keep the full field of view and request more optical detail for a selected dial."""
+        with self._lock:
+            if enabled != self._gauge_detail:
+                self._detail_too_large = False
+            self._gauge_detail = enabled
 
     def set_live(self, live):
         if type(live) is not bool:
@@ -329,11 +350,13 @@ class Controller:
         elif self._need_status or now >= self._next_status:
             cmd = {"cmd": "status"}
         elif (not self._mode_check_required and self._s["viewing"] and self._s["live"] and now >= self._next_image
+              and (self._s["camera"] != "wide" or now - self._last_contact >= WIDE_CAPTURE_REST)
               and ((self._move_id is None and self._s["busy"] is not True)
                    or now >= self._probe_motion_at)
               and self._s["cameras"][self._s["camera"]] is not False):
             camera = self._s["camera"]
-            cmd = dict(PREVIEWS[camera], cmd="img", cam=camera, res="VGA")
+            settings = GAUGE_DETAIL if self._gauge_detail and not self._detail_too_large else PREVIEWS[camera]
+            cmd = dict(settings, cmd="img", cam=camera, res="VGA")
         else:
             return
         self._request_id += 1
@@ -414,6 +437,10 @@ class Controller:
         self._pose(packet)
         if not packet.get("ok"):
             reason = str(packet.get("err", "Command failed"))
+            if (reason == "image too big, lower q" and wait["cmd"] == "img" and not wait.get("discard")
+                    and wait.get("q") == GAUGE_DETAIL["q"]):
+                self._detail_too_large = True
+                reason = "Gauge image exceeds the camera buffer. Resuming standard image quality."
             if wait["cmd"] == "img" and reason == "camera not found":
                 self._s["cameras"][wait["cam"]] = False
             if wait["cmd"] == "jog":
@@ -425,6 +452,9 @@ class Controller:
             if self._s["busy"] is True:
                 self._probe_motion_at = now + 6
             self._s.update(phase="moving" if self._s["busy"] else "idle", message=reason)
+            if wait["cmd"] == "img" and not wait.get("discard") and reason in (
+                    "capture failed", "bad jpeg from camera", "decode failed"):
+                self._reject_preview("Camera capture failed ({0}).".format(reason))
             return
         if wait["cmd"] == "img":
             if packet.get("cam") == wait["cam"] and type(packet.get("img")) is int:
@@ -498,7 +528,7 @@ class Controller:
         if wait.get("discard") or wait["cam"] != self._s["camera"]:
             return
         if not packet.get("ok"):
-            self._s["message"] = "Incomplete image. Waiting for a fresh frame."
+            self._reject_preview("Incomplete image.")
             return
         try:
             jpeg = base64.b64decode(packet["jpg"], validate=True)
@@ -507,11 +537,11 @@ class Controller:
         if (not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9")
                 or len(jpeg) != packet.get("bytes")
                 or (metadata and metadata.get("bytes") != len(jpeg))):
-            self._s["message"] = "Invalid camera frame. Waiting for a fresh frame."
+            self._reject_preview("Invalid camera frame.")
             return
-        self._jpeg = jpeg
+        # A correctly transported but unusable exposure still acknowledges
+        # capture and advances the camera's packet sequence.
         self._last_image = (image_id, view)
-        self._frame_version += 1
         if self._move_id is not None or self._s["busy"] is True:
             # If the done packet was lost, a successful capture confirms rest, not the pose.
             self._s.update(pan=None, tilt=None, motion_direction=None)
@@ -519,6 +549,14 @@ class Controller:
         self._move_id = None
         self._s["cameras"][wait["cam"]] = True
         self._s["busy"] = False
+        try:
+            level, gain = self._exposure.measure(jpeg, (wait["cam"], wait["motion"]))
+        except ValueError as error:
+            self._reject_preview(str(error))
+            return
+        self._jpeg = jpeg
+        self._frame_version += 1
         self._s.update(frame_version=self._frame_version, frame_camera=wait["cam"],
                        frame_time=time.time(), frame_pose=wait["pose"],
-                       frame_motion=wait["motion"], frame_info=metadata, message="Camera frame received.")
+                       frame_motion=wait["motion"], frame_info=metadata, message="Camera frame received.",
+                       frame_luma=level, frame_gain=gain, preview_issue=None, preview_reject_streak=0)

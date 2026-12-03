@@ -2,8 +2,8 @@
 
 import argparse
 import json
-import math
 import mimetypes
+import secrets
 import threading
 import time
 from collections import deque
@@ -13,117 +13,230 @@ from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from controller import Controller
-from vision import GaugeVision
+from gauge_store import GaugeStore
+from vision import GaugeVision, match_detection
 
 
 STATIC = Path(__file__).resolve().parent / "static"
 
 
 class Console:
-    def __init__(self, port, vision):
+    def __init__(self, port, vision, profile_path=None):
         self.radio = Controller()
         self.radio.set_viewing(False)
         self.vision = vision
-        self.available = vision.snapshot()["state"] != "unavailable"
+        self.store = GaugeStore(profile_path)
+        self.active_gauge_id = None
         self.lock = threading.Lock()
-        self.gauge = self.pose = self.target = self.reading = self.submitted = None
-        self.selectable_frames = deque(maxlen=240)
+        self.pose = self.target = self.gauge = self.reading = self.compression = None
+        # A scale dialog may outlive a server restart in another browser tab.
+        self.next_target_id = secrets.randbits(40)
+        # Retain each analyzed JPEG with its boxes so browser clicks refer to the
+        # exact pixels displayed, even when LoRa delivers frames faster than inference.
+        self.analyzed = deque(maxlen=3)
+        self.inflight = self.submitted = None
         self.last_view = None
         self.closed = threading.Event()
         self.radio.connect(port)
         self.worker = threading.Thread(target=self._maintain, daemon=True)
         self.worker.start()
 
-    def _forget_gauge(self, forget_target=True):
+    def _reset_work(self):
+        self.vision.clear()
+        self.inflight = self.submitted = self.reading = self.compression = None
+
+    def _forget_view(self):
+        self._reset_work()
+        self.pose = self.target = self.gauge = self.active_gauge_id = None
+        self.radio.set_gauge_detail(False)
+        self.analyzed.clear()
+
+    @staticmethod
+    def _settled(s):
+        return (s["online"] and s["busy"] is False and not s["queued"] and not s["motion_direction"]
+                and s["phase"] not in ("moving", "stopping"))
+
+    @classmethod
+    def _current_frame(cls, s):
+        pose = s["frame_pose"] or {}
+        return (not s.get("preview_issue") and cls._settled(s) and s["frame_camera"] == s["camera"]
+                and s["frame_motion"] is not None and s["frame_motion"] == s["last_motion"]
+                and all(pose.get(k) in (None, s[k]) or s[k] is None for k in ("pan", "tilt")))
+
+    def _accept_result(self, result):
+        frame, jpeg = self.inflight
+        self.inflight = self.reading = self.compression = None
+        if result["detection_frame_id"] != frame["version"]:
+            self.analyzed.clear()
+            if self.target:
+                self.target = dict(self.target, box_id=None)
+            return
+        boxes = [dict(detection, id=index) for index, detection in enumerate(result["detections"])]
+        frame = dict(frame, boxes=boxes)
+        if self.analyzed and self.analyzed[-1][0]["version"] == frame["version"]:
+            self.analyzed.pop()
+        self.analyzed.append((frame, jpeg))
+        if self.target is None:
+            return
+        index = match_detection(self.target["region"], boxes)
+        if index is None:
+            # Preserve the last known region on this stationary view. Only a
+            # unique spatial match can acquire a new reading for this target.
+            self.target = dict(self.target, box_id=None)
+            return
+        self.target = dict(self.target, box_id=index, region=boxes[index]["region"])
         if self.gauge is not None:
-            self.vision.clear()
-        self.gauge = self.reading = self.submitted = None
-        if forget_target:
-            self.pose = self.target = None
-            self.selectable_frames.clear()
+            self.compression = result.get("compression")
+            if result["state"] == "reading":
+                self.reading = {key: result[key] for key in ("frame_id", "value", "unit")}
 
     def _update_vision(self, s):
-        pose = (s["pan"], s["tilt"], s["last_motion"])
-        settled = (s["online"] and s["camera"] == "tele" and s["busy"] is False
-                   and not s["queued"] and not s["motion_direction"]
-                   and s["phase"] not in ("moving", "stopping"))
-        # The node only captures at rest. A missing status reply can leave absolute
-        # angles unknown even though the completed JPEG confirms this motion revision.
-        changed = self.pose is None or any(a != b for a, b in zip(self.pose, pose)
-                                           if a is not None and b is not None)
-        if not settled or changed:
+        if not self._settled(s):
             if self.pose is not None:
-                self._forget_gauge()
-            if not settled:
-                return
-            self.pose = pose
-        else:
-            self.pose = tuple(old if new is None else new for old, new in zip(self.pose, pose))
-        if self._has_gauge_frame(s):
-            version = s["frame_version"]
-            if not self.selectable_frames or version != self.selectable_frames[-1]:
-                self.selectable_frames.append(version)
-        if self.gauge is None:
-            return
+                self._forget_view()
+            return self.vision.snapshot()
+        # A frame can confirm that a motion finished before angles are reported.
+        pose = (s["camera"], s["last_motion"], s["pan"], s["tilt"])
+        if self.pose and any(old != new for old, new in zip(self.pose, pose)
+                             if old is not None and new is not None):
+            self._forget_view()
+        self.pose = tuple(new if new is not None else old
+                          for old, new in zip(self.pose or pose, pose))
+        if s.get("preview_issue"):
+            if self.inflight or self.analyzed:
+                self._reset_work()
+                self.analyzed.clear()
+                if self.target:
+                    self.target = dict(self.target, box_id=None)
+            return self.vision.snapshot()
         result = self.vision.snapshot()
-        if result["state"] == "reading":
-            self.reading = {key: result[key] for key in ("frame_id", "value", "unit")}
-        elif result["state"] in ("fault", "review"):
-            self.reading = None
+        if self.inflight and (result["frame_id"] == self.inflight[0]["version"]
+                              or result["state"] == "unavailable"):
+            self._accept_result(result)
         version = s["frame_version"]
-        if (result["state"] != "processing" and self.submitted != version
-                and self._has_gauge_frame(s)):
+        if (self.inflight is None and self.submitted != version and self.last_view is not None
+                and result["state"] != "unavailable" and self._current_frame(s)):
             _, jpeg = self.radio.latest_frame(version)
             if jpeg:
                 self.submitted = version
-                self.vision.submit(version, jpeg, region=self.target["region"], **self.gauge)
-
-    @staticmethod
-    def _has_gauge_frame(s):
-        pose = s["frame_pose"] or {}
-        return (s["camera"] == s["frame_camera"] == "tele" and s["online"]
-                and s["busy"] is False and not s["queued"] and s["phase"] not in ("moving", "stopping")
-                and not s["motion_direction"] and s["frame_motion"] is not None
-                and all(pose.get(k) in (None, s[k]) or s[k] is None for k in ("pan", "tilt"))
-                and s["frame_motion"] == s["last_motion"])
+                frame = dict(version=version, camera=s["camera"], motion=s["last_motion"],
+                             time=s["frame_time"], pose=s["frame_pose"], gain=s.get("frame_gain", 1.0))
+                self.inflight = (frame, jpeg)
+                self.vision.submit(version, jpeg, region=self.target["region"] if self.target else None,
+                                   **(self.gauge or {}))
+                result = self.vision.snapshot()
+        return result
 
     def _maintain(self):
-        while not self.closed.wait(0.45):
+        while not self.closed.wait(0.25):
             with self.lock:
                 if self.last_view is not None and time.monotonic() - self.last_view > 8:
                     self.last_view = None
                     self.radio.set_viewing(False)
-                if self.pose is not None:
+                if self.last_view is not None or self.inflight:
                     self._update_vision(self.radio.state())
 
     def _state(self):
         s = self.radio.state()
-        self._update_vision(s)
-        s.update(vision_available=self.available, gauge=self.gauge, target=self.target, reading=self.reading,
-                 vision_message=self.vision.snapshot()["message"])
+        result = self._update_vision(s)
+        message = result["message"]
+        if result.get("issues"):
+            message += " " + ". ".join(result["issues"])
+        try:
+            profiles, store_error = self.store.profiles(), None
+        except RuntimeError as exc:
+            profiles, store_error = [], str(exc)
+        s.update(server_time=time.time(), vision_available=result["state"] != "unavailable", vision_state=result["state"],
+                 vision_message=message, gauge=self.gauge, target=self.target,
+                 saved_gauges=profiles, active_gauge_id=self.active_gauge_id, saved_gauge_error=store_error,
+                 reading=self.reading, compression=self.compression,
+                 detection_frame=self.analyzed[-1][0] if self.analyzed else None)
         return s
 
     def _set_target(self, data):
-        region = data.get("region")
-        if "region" not in data:
-            raise ValueError("A gauge region is required.")
-        if region is None:
-            self._forget_gauge()
+        if "detection_id" not in data:
+            raise ValueError("Choose a detected gauge.")
+        box_id = data["detection_id"]
+        if box_id is None:
+            self._reset_work()
+            self.target = self.gauge = self.active_gauge_id = None
+            self.radio.set_gauge_detail(False)
             return
+        if type(box_id) is not int or type(data.get("frame_version")) is not int:
+            raise ValueError("Choose a box from a detected frame.")
         s = self.radio.state()
         self._update_vision(s)
-        if (not self._has_gauge_frame(s) or type(data.get("motion")) is not int
-                or data["motion"] != s["last_motion"] or type(data.get("frame_version")) is not int
-                or data["frame_version"] not in self.selectable_frames):
-            raise RuntimeError("The view changed. Select the gauge again on a settled telephoto frame.")
-        if (not isinstance(region, list) or len(region) != 4
-                or any(type(x) not in (int, float) or not math.isfinite(x) or not 0 <= x <= 1 for x in region)):
-            raise ValueError("Select a rectangle inside the camera image.")
-        x, y, width, height = region
-        if (min(width, height) < 0.02 or x + width > 1.0000001 or y + height > 1.0000001):
-            raise ValueError("Draw a rectangle around the entire gauge inside the image.")
-        self._forget_gauge(forget_target=False)
-        self.target = {"region": region, "motion": s["last_motion"]}
+        if (not self._current_frame(s) or data.get("camera") != s["camera"]
+                or type(data.get("motion")) is not int or data["motion"] != s["last_motion"]):
+            raise RuntimeError("The camera view changed. Choose a box on the current frame.")
+        selected = next((frame for frame, _ in self.analyzed if frame["version"] == data["frame_version"]), None)
+        if (selected is None or data.get("frame_time") != selected["time"]
+                or not 0 <= box_id < len(selected["boxes"])):
+            raise RuntimeError("That detection expired. Choose a box on the current frame.")
+        # Follow a click through every newer analyzed frame. Never carry a scale
+        # across a missed or ambiguous match between neighboring dials.
+        for frame, _ in self.analyzed:
+            if frame["version"] > selected["version"]:
+                box_id = match_detection(selected["boxes"][box_id]["region"], frame["boxes"])
+                if box_id is None:
+                    raise RuntimeError("The gauge moved or disappeared. Choose a box again.")
+                selected = frame
+        # A profile explicitly armed while there was no target applies to the
+        # next click. Choosing a different box starts an independent selection.
+        if self.target:
+            if match_detection(self.target["region"], selected["boxes"]) == box_id:
+                return
+            self.gauge = self.active_gauge_id = None
+        self._reset_work()
+        self.target = dict(id=self.next_target_id, box_id=box_id, region=selected["boxes"][box_id]["region"],
+                           motion=s["last_motion"], camera=s["camera"])
+        self.next_target_id += 1
+        self.radio.set_gauge_detail(True)
+
+    def _check_target(self, data):
+        s = self.radio.state()
+        self._update_vision(s)
+        if (not self.target or not self._settled(s) or type(data.get("target_id")) is not int
+                or type(data.get("motion")) is not int or self.target["id"] != data["target_id"]
+                or self.target["motion"] != data["motion"] or self.target["camera"] != s["camera"]):
+            raise RuntimeError("The selected gauge changed. Choose its box again.")
+
+    def _apply_profile(self, profile):
+        self._reset_work()
+        self.active_gauge_id = profile["id"]
+        self.gauge = {k: profile[k] for k in ("minimum", "maximum", "unit")}
+
+    def _set_scale(self, data):
+        self._check_target(data)
+        profile_id = data.get("profile_id", self.active_gauge_id)
+        if profile_id != self.active_gauge_id:
+            raise RuntimeError("The active saved gauge changed. Reopen its scale to edit it.")
+        profile = self.store.save(profile_id, data.get("name"), data.get("minimum"),
+                                  data.get("maximum"), data.get("unit"))
+        self._apply_profile(profile)
+
+    def _profile_action(self, data):
+        profile_id = data.get("id")
+        if data.get("action") == "delete":
+            self.store.delete(profile_id)
+            if profile_id == self.active_gauge_id:
+                self._reset_work()
+                self.gauge = self.active_gauge_id = None
+        elif data.get("action") == "use":
+            if self.target or data.get("target_id") is not None:
+                self._check_target(data)
+            self._apply_profile(self.store.get(profile_id))
+        else:
+            raise ValueError("Choose a saved gauge action.")
+
+    def frame(self, version, captured_at=None):
+        with self.lock:
+            if captured_at is None or self.radio.state()["frame_time"] == captured_at:
+                _, jpeg = self.radio.latest_frame(version)
+                if jpeg is not None:
+                    return jpeg
+            return next((jpg for frame, jpg in self.analyzed if frame["version"] == version
+                         and captured_at in (None, frame["time"])), None)
 
     def state(self):
         with self.lock:
@@ -136,15 +249,15 @@ class Console:
         with self.lock:
             if action == "jog":
                 self.radio.jog(data.get("pan", 0), data.get("tilt", 0))
-                self._forget_gauge()
+                self._forget_view()
             elif action == "stop":
                 self.radio.stop()
-                self._forget_gauge()
+                self._forget_view()
             elif action == "lens":
                 previous = self.radio.state()["camera"]
                 self.radio.set_camera(data.get("lens"))
                 if previous != data["lens"]:
-                    self._forget_gauge()
+                    self._forget_view()
             elif action == "live":
                 self.radio.set_live(data.get("live"))
             elif action == "encryption":
@@ -152,23 +265,9 @@ class Console:
             elif action == "target":
                 self._set_target(data)
             elif action == "gauge":
-                if not self.available:
-                    raise RuntimeError("The gauge reader and its trained weights are required.")
-                s = self.radio.state()
-                self._update_vision(s)
-                if (not self._has_gauge_frame(s) or data.get("motion", s["last_motion"]) != s["last_motion"]):
-                    raise RuntimeError("Wait for a new telephoto frame after the head stops, then set the scale.")
-                current_region = self.target["region"] if self.target else None
-                if data.get("region", current_region) != current_region:
-                    raise RuntimeError("The gauge selection changed. Reopen the scale settings.")
-                low, high, unit = (data.get(k) for k in ("minimum", "maximum", "unit"))
-                if (any(type(x) not in (int, float) or not math.isfinite(x) for x in (low, high))
-                        or low >= high or not isinstance(unit, str) or not 1 <= len(unit.strip()) <= 24):
-                    raise ValueError("Enter a finite scale minimum, a larger maximum and a unit.")
-                self._forget_gauge(forget_target=False)
-                if self.target is None:
-                    self.target = {"region": [0, 0, 1, 1], "motion": s["last_motion"]}
-                self.gauge = dict(minimum=low, maximum=high, unit=unit.strip())
+                self._set_scale(data)
+            elif action == "profile":
+                self._profile_action(data)
             return self._state()
 
     def close(self):
@@ -176,6 +275,7 @@ class Console:
         self.worker.join()
         self.radio.close()
         self.vision.close()
+        self.store.close()
 
 
 class LocalServer(ThreadingMixIn, HTTPServer):
@@ -212,10 +312,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, app.state())
         elif target.path == "/api/frame":
             try:
-                version = int(parse_qs(target.query)["v"][0])
+                query = parse_qs(target.query)
+                version = int(query["v"][0])
+                captured_at = float(query["time"][0]) if "time" in query else None
             except (KeyError, ValueError):
-                return self._json(400, {"error": "A frame version is required."})
-            _, jpeg = app.radio.latest_frame(version)
+                return self._json(400, {"error": "Use a numeric frame version and capture time."})
+            jpeg = app.frame(version, captured_at)
             if jpeg is None:
                 return self._json(409, {"error": "Frame superseded. Refresh the camera state."})
             self._send(200, jpeg, "image/jpeg")
@@ -233,7 +335,8 @@ class Handler(BaseHTTPRequestHandler):
                        or "application/octet-stream")
 
     def do_POST(self):
-        actions = ("/api/jog", "/api/stop", "/api/lens", "/api/live", "/api/gauge", "/api/target", "/api/encryption")
+        actions = ("/api/jog", "/api/stop", "/api/lens", "/api/live", "/api/gauge", "/api/target",
+                   "/api/encryption", "/api/profile")
         if self.path not in actions:
             return self._json(404, {"error": "Unknown control."})
         origin = self.headers.get("Origin")
@@ -262,7 +365,7 @@ def main():
     parser.add_argument("--serial", required=True, help="Base station serial port, e.g. COM4 or /dev/ttyACM0")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: local machine)")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--reader", help="Override the bundled JetsonGaugeDetection reader path")
+    parser.add_argument("--reader", help="Override the bundled MLGaugeReader/GaugeReader source")
     parser.add_argument("--weights", help="Path to trained gauge model weights")
     args = parser.parse_args()
     with LocalServer((args.host, args.port), Handler) as server:

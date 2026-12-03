@@ -11,6 +11,8 @@ class ArducamMega {
 
   // Returns the sensor ID (0x81..0x87), or 0 if nothing answers.
   uint8_t begin() {
+    id_ = 0;
+    curRes_ = 0xFF;
     pinMode(cs_, OUTPUT);
     digitalWrite(cs_, HIGH);
     write(0x07, 0x40);                 // reset
@@ -18,9 +20,7 @@ class ArducamMega {
     if (!waitIdle(2500)) return 0;
     id_ = read(0x40);
     if (id_ < 0x81 || id_ > 0x87) return id_ = 0;
-    waitIdle(100);
-    write(0x0A, 0x78);
-    waitIdle(100);
+    if (!waitIdle(2500) || !configure(0x0A, 0x78)) return id_ = 0;
     return id_;
   }
 
@@ -35,10 +35,8 @@ class ArducamMega {
     uint8_t code = resCode(res);
     int shots = 1;
     if (code != curRes_) {
-      write(0x20, 0x01);               // JPEG
-      waitIdle(100);
-      write(0x21, code);
-      waitIdle(100);
+      curRes_ = 0xFF;                  // a partial update must be retried
+      if (!waitIdle(2500) || !configure(0x20, 0x01) || !configure(0x21, code)) return 0;
       curRes_ = code;
       shots = 2;                       // first frame after a size change can be stale
     }
@@ -73,9 +71,11 @@ class ArducamMega {
   // own library. FIFO_SPI_HZ: drop to 4000000 if long reads come back corrupted.
   static const uint32_t FIFO_SPI_HZ = 8000000;
   void readFifo(uint8_t *buf, size_t n) {
-    static uint8_t zeros[255];
+    // The ESP32 SPI HAL uses 32-bit buffer accesses. Keep intermediate
+    // destinations aligned and allow a full word read at the end of zeros.
+    alignas(4) static const uint8_t zeros[252] = {};
     while (n) {
-      size_t k = n > 255 ? 255 : n;
+      size_t k = n > sizeof(zeros) ? sizeof(zeros) : n;
       spi_.beginTransaction(SPISettings(FIFO_SPI_HZ, MSBFIRST, SPI_MODE0));
       digitalWrite(cs_, LOW);
       spi_.transfer(0x3C);
@@ -112,6 +112,13 @@ class ArducamMega {
     spi_.transfer(addr | 0x80);
     spi_.transfer(val);
     deselect();
+  }
+
+  bool configure(uint8_t addr, uint8_t val) {
+    write(addr, val);
+    if (waitIdle(2500)) return true;
+    Serial.printf("Camera CS %d timed out waiting for register 0x%02x\n", cs_, addr);
+    return false;
   }
 
   uint8_t read(uint8_t addr) {

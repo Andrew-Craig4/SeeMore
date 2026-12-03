@@ -4,12 +4,29 @@ import argparse
 import errno
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import time
 
 
 APP = Path(__file__).resolve().parent
+
+# Run this check in the target environment. Use pip's own version rules for
+# minimums and CPU-build suffixes without contacting an index on startup.
+CHECK_REQUIREMENTS = """
+import sys
+from importlib.metadata import PackageNotFoundError, version
+from pip._vendor.packaging.requirements import Requirement
+for text in sys.argv[1:]:
+    req = Requirement(text)
+    try:
+        if req.specifier.contains(version(req.name), prereleases=True):
+            continue
+    except PackageNotFoundError:
+        pass
+    print(text)
+"""
 
 
 def lock_setup(lock):
@@ -30,13 +47,17 @@ def lock_setup(lock):
         fcntl.flock(lock, fcntl.LOCK_EX)
 
 
-def app_python():
-    requirements = APP / "requirements.txt"
-    pins = {line.partition("#")[0].strip().lower()
-            for line in requirements.read_text(encoding="utf-8").splitlines()}
+def app_python(vision=False, env=None):
+    requirements = [APP / "requirements.txt"]
+    if vision:
+        requirements.append(APP / "requirements-vision.txt")
+    pins = {line.partition("#")[0].strip().lower() for path in requirements
+            for line in path.read_text(encoding="utf-8").splitlines()}
     pins.discard("")
-    env = APP / ".venv"
-    env.mkdir(exist_ok=True)
+    if env is None:
+        # A camera-only installation may already use a different Python version.
+        env = APP / (".venv-vision-{}{}".format(*sys.version_info[:2]) if vision else ".venv")
+    env.mkdir(parents=True, exist_ok=True)
     python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     pip = [str(python), "-I", "-m", "pip", "--disable-pip-version-check"]
     with (env / ".launch-lock").open("a+b") as lock:
@@ -54,13 +75,24 @@ def app_python():
             print("Creating SeeMore's Python environment in {}".format(env), flush=True)
             subprocess.check_call([sys.executable, "-I", "-m", "venv", str(env)])
         # Checking installed pins is local; a configured app starts offline.
-        check = subprocess.run(pip + ["freeze", "--local"], stdout=subprocess.PIPE,
+        check = subprocess.run([str(python), "-I", "-c", CHECK_REQUIREMENTS] + sorted(pins), stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, universal_newlines=True)
         if check.returncode:
             subprocess.check_call([str(python), "-I", "-m", "ensurepip"])
-        if check.returncode or not pins.issubset(check.stdout.lower().splitlines()):
+        missing = pins if check.returncode else set(check.stdout.splitlines())
+        if missing:
+            if vision:
+                subprocess.check_call([str(python), "-I", "-c",
+                    "import sys; sys.exit(0 if (3,10) <= sys.version_info[:2] <= (3,12) else "
+                    "'The automatic CPU vision install needs Python 3.10–3.12. "
+                    "You can also pass --vision-python with an existing compatible environment.')"])
+                cpu_pins = sorted(p for p in missing if p.startswith(("torch==", "torchvision==")))
+                if (cpu_pins and sys.platform in ("win32", "linux")
+                        and platform.machine().lower() in ("amd64", "x86_64")
+                        and not os.getenv("PIP_NO_INDEX") and not os.getenv("PIP_FIND_LINKS")):
+                    subprocess.check_call(pip + ["install", "--index-url", "https://download.pytorch.org/whl/cpu"] + cpu_pins)
             print("Installing SeeMore's pinned dependencies.", flush=True)
-            subprocess.check_call(pip + ["install", "-r", str(requirements)])
+            subprocess.check_call(pip + ["install"] + [item for path in requirements for item in ("-r", str(path))])
     return str(python)
 
 
@@ -69,11 +101,22 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--list", action="store_true", help="List serial ports and their USB details")
     mode.add_argument("--serial", help="Base station port, e.g. COM4 or /dev/ttyACM0")
+    ml = parser.add_mutually_exclusive_group()
+    ml.add_argument("--vision", action="store_true", help="Install and reuse the CPU gauge detector and reader")
+    ml.add_argument("--vision-python", type=Path, help="Use an existing ML environment's Python executable")
     parser.add_argument("--host", default="127.0.0.1", help="Server bind address (default: this computer)")
     parser.add_argument("--port", type=int, default=8765, help="Server port (default: 8765)")
     args = parser.parse_args()
     try:
-        python = app_python()
+        if args.vision_python:
+            # Keep the venv path: resolving its symlink can select the system interpreter.
+            python = os.path.abspath(str(args.vision_python.expanduser()))
+            subprocess.check_call([python, "-E", "-s", "-B", "-c",
+                                   "import cv2, numpy, serial, torch, torchvision, ultralytics, sys; "
+                                   "ultralytics.YOLO(sys.argv[1], task='pose')",
+                                   str(APP.parent / "MLGaugeReader" / "best.pt")])
+        else:
+            python = app_python(vision=args.vision)
     except (OSError, subprocess.CalledProcessError) as exc:
         print("Could not prepare SeeMore's Python environment: {}".format(exc), file=sys.stderr)
         if (sys.platform.startswith("linux") and isinstance(exc, subprocess.CalledProcessError)

@@ -1,4 +1,4 @@
-To prepare training photos with the deployed setup app’s **telephoto or wide-angle JPEG settings**, see the [offline camera compression exporter](../training/compression/README.md). The `compress_gauge` script below supports separate byte-budget experiments.
+The setup app uses `best.pt` to find dials in the received JPEG from either camera. Once the operator selects a dial, the camera sends more detail and the host uses the original prediction and visible needle to read it. Operators can save named scales that increase or decrease. `compress_gauge` remains available for offline crop and compression experiments. See the [setup guide](../setup-app/README.md#aim-and-select-a-gauge) and the [offline camera and crop examples](../training/compression/README.md).
 
 There are three files inside the Machine Learning Gauge Reader file
 1. Gauge Reader.py

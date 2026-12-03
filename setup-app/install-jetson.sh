@@ -2,13 +2,25 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: bash setup-app/install-jetson.sh /dev/serial/by-id/BASE-STATION" >&2
+  echo "Usage: bash setup-app/install-jetson.sh [--vision | --vision-python /absolute/path/to/python] /dev/serial/by-id/BASE-STATION" >&2
   echo "You may also use the fixed USB socket's /dev/serial/by-path/ entry." >&2
 }
 
-if [[ ${1:-} == --help ]]; then usage; exit 0; fi
-if (( $# != 1 )); then usage; exit 2; fi
-serial=$1
+vision_mode=keep
+runner=
+serial=
+while (( $# )); do
+  case "$1" in
+    --help) usage; exit 0 ;;
+    --vision) [[ "$vision_mode" == keep ]] || { usage; exit 2; }; vision_mode=install ;;
+    --vision-python)
+      [[ "$vision_mode" == keep && "${2:-}" == /* ]] || { usage; exit 2; }
+      vision_mode=existing; runner=$2; shift ;;
+    -*) usage; exit 2 ;;
+    *) [[ -z "$serial" ]] || { usage; exit 2; }; serial=$1 ;;
+  esac
+  shift
+done
 case "${serial%/*}" in
   /dev/serial/by-id|/dev/serial/by-path) ;;
   *) usage; exit 2 ;;
@@ -31,10 +43,10 @@ marker='# Managed by SeeMore setup-app/install-jetson.sh'
 work=$(mktemp -d)
 trap 'rm -f -- "$work/unit" "$work/previous"; rmdir -- "$work"' EXIT
 
-for file in server.py controller.py preview_profiles.py vision.py requirements.txt static/index.html static/app.js static/style.css; do
+for file in server.py controller.py gauge_store.py preview_profiles.py preview_quality.py vision.py launch.py requirements.txt static/index.html static/app.js static/style.css; do
   [[ -f "$app_dir/$file" ]] || { echo "Missing app file: $file" >&2; exit 1; }
 done
-python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 6) else "Python 3.6 or newer is required.")'
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else "Python 3.8 or newer is required.")'
 getent group dialout >/dev/null || { echo "The Linux serial-access group dialout is missing." >&2; exit 1; }
 # Query the system manager before creating anything on a non-systemd machine.
 systemctl show --property=Version --value >/dev/null
@@ -53,45 +65,65 @@ if [[ -e "$unit_path" ]]; then
     exit 1
   fi
   cp -- "$unit_path" "$work/previous"
-fi
-
-if [[ -e "$venv" && ! -f "$venv/pyvenv.cfg" ]]; then
-  echo "The environment path already contains an unrelated file or directory: $venv" >&2
-  exit 1
-fi
-if [[ ! -x "$venv/bin/python" ]]; then
-  python3 -m venv "$venv" || { echo "Install python3-venv for this Python interpreter and rerun." >&2; exit 1; }
-fi
-if ! grep -Eq '^include-system-site-packages[[:space:]]*=[[:space:]]*false$' "$venv/pyvenv.cfg"; then
-  echo "An isolated Python virtual environment is required at $venv." >&2; exit 1
-fi
-if ! "$venv/bin/python" -c 'import serial; assert serial.VERSION == "3.5"' >/dev/null 2>&1; then
-  if ! "$venv/bin/python" -m pip --version >/dev/null 2>&1; then
-    python3 -m venv "$venv" || { echo "Install python3-venv and rerun." >&2; exit 1; }
+  if [[ "$vision_mode" == keep ]]; then
+    runner=$(sed -n 's/^# Vision interpreter: //p' "$work/previous")
+    if [[ -n "$runner" ]]; then vision_mode=existing; fi
   fi
-  "$venv/bin/python" -m pip install --disable-pip-version-check --no-input -r "$app_dir/requirements.txt"
 fi
-"$venv/bin/python" -B "$app_dir/server.py" --help >/dev/null
 
-python3 - "$app_dir" "$venv" "$serial" "$owner" "$marker" >"$work/unit" <<'PY'
+if [[ "$vision_mode" != existing ]]; then
+  if [[ "$vision_mode" == install ]]; then
+    version=$(python3 -c 'import sys; print("%d%d" % sys.version_info[:2])')
+    venv="$HOME/.local/share/seemore-console/vision-cpu-$version"
+  fi
+  python3 -B - "$app_dir" "$venv" "$vision_mode" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from launch import app_python
+app_python(vision=sys.argv[3] == "install", env=Path(sys.argv[2]))
+PY
+  runner="$venv/bin/python"
+fi
+[[ "$runner" == /* && -x "$runner" ]] || { echo "Missing service Python interpreter: $runner" >&2; exit 1; }
+if [[ "$vision_mode" != keep ]]; then
+  "$runner" -B - "$app_dir" <<'PY'
+import sys
+from pathlib import Path
+import cv2, numpy, serial, torch, torchvision, ultralytics
+app = Path(sys.argv[1])
+for name in ("GaugeReader", "best.pt"):
+    if not (app.parent / "MLGaugeReader" / name).is_file():
+        sys.exit("Copy the repository's MLGaugeReader directory next to setup-app.")
+ultralytics.YOLO(str(app.parent / "MLGaugeReader" / "best.pt"), task="pose")
+print("Verified SeeMore gauge model with Ultralytics " + ultralytics.__version__)
+PY
+fi
+"$runner" -B "$app_dir/server.py" --help >/dev/null
+
+python3 - "$app_dir" "$runner" "$serial" "$owner" "$marker" "$vision_mode" >"$work/unit" <<'PY'
 import hashlib
 import sys
 from pathlib import Path
 
-app, venv, serial, owner, marker = sys.argv[1:]
+app, runner, serial, owner, marker, vision_mode = sys.argv[1:]
 if any(ord(c) < 32 or ord(c) == 127 for value in sys.argv[1:] for c in value):
     sys.exit("Paths and account names must be free of control characters.")
 def argument(value):
     return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
 
 digest = hashlib.sha256()
-for name in ('server.py', 'controller.py', 'preview_profiles.py', 'vision.py', 'requirements.txt'):
+for name in ('server.py', 'controller.py', 'gauge_store.py', 'preview_profiles.py', 'preview_quality.py', 'vision.py', 'requirements.txt'):
     digest.update((Path(app) / name).read_bytes())
 print(marker)
+if vision_mode != 'keep':
+    print('# Vision interpreter: ' + runner)
+    for name in ('GaugeReader', 'best.pt'):
+        digest.update((Path(app).parent / 'MLGaugeReader' / name).read_bytes())
 print('# App version: ' + digest.hexdigest())
 print('[Unit]\nDescription=SeeMore camera setup console\nAfter=network.target')
 print('[Service]\nType=simple\nUser=' + owner + '\nSupplementaryGroups=dialout')
-args = [venv + '/bin/python', '-B', '-u', app + '/server.py', '--serial', serial,
+args = [runner, '-B', '-u', app + '/server.py', '--serial', serial,
         '--host', '0.0.0.0', '--port', '8765']
 print('ExecStart=/usr/bin/env ' + ' '.join(map(argument, args)))
 print('NoNewPrivileges=yes\nUMask=0077\nRestart=on-failure\nRestartSec=3\n[Install]\nWantedBy=multi-user.target')

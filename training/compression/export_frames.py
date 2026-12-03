@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "setup-app"))
-from preview_profiles import PREVIEWS
+from preview_profiles import GAUGE_DETAIL, PREVIEWS
 from vision import _crop_jpeg
 
 
@@ -178,7 +178,7 @@ def export(args):
         raise ValueError("output must be outside the input")
     plan = export_plan(input_files(source))
     codec = codec_path(args.codec)
-    profile = PREVIEWS[args.lens]
+    profile = GAUGE_DETAIL if args.gauge_detail else PREVIEWS[args.lens]
     region = tuple(args.region) if args.region else None
     if region is not None:
         x, y, w, h = region
@@ -234,6 +234,7 @@ def main():
     parser.add_argument("input", type=Path, help="a baseline VGA JPEG or a directory of images")
     parser.add_argument("output", type=Path, help="a new directory outside the input")
     parser.add_argument("--lens", choices=sorted(PREVIEWS), default="tele")
+    parser.add_argument("--gauge-detail", action="store_true", help="match the app's higher-detail image for a selected gauge")
     parser.add_argument("--codec", type=Path, help="path to the native firmware codec executable")
     parser.add_argument("--prepare-vga", action="store_true",
                         help="approximate camera VGA input from other photos (requires Pillow)")
