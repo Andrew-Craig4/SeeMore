@@ -10,14 +10,17 @@ class ArducamMega {
   ArducamMega(SPIClass &spi, int cs) : spi_(spi), cs_(cs) {}
 
   // Returns the sensor ID (0x81..0x87), or 0 if nothing answers.
-  uint8_t begin() {
+  // Also used to recover a camera that reset itself (e.g. after a supply dip): it puts the
+  // camera back in a known state and forgets the cached resolution so it is sent again.
+  // idleMs: how long to wait for the camera to answer (shorter for quick re-checks).
+  uint8_t begin(uint32_t idleMs = 2500) {
     id_ = 0;
     curRes_ = 0xFF;
     pinMode(cs_, OUTPUT);
     digitalWrite(cs_, HIGH);
     write(0x07, 0x40);                 // reset
     delay(10);
-    if (!waitIdle(2500)) return 0;
+    if (!waitIdle(idleMs)) return 0;
     id_ = read(0x40);
     if (id_ < 0x81 || id_ > 0x87) return id_ = 0;
     if (!waitIdle(2500) || !configure(0x0A, 0x78)) return id_ = 0;
@@ -26,19 +29,30 @@ class ArducamMega {
 
   bool ok() const { return id_ != 0; }
 
+  // Frame size the camera should produce for a resolution name (same fallback as resCode).
+  static void resSize(const char *r, int &w, int &h) {
+    struct { const char *n; int w, h; } t[] = {
+      {"QVGA", 320, 240}, {"VGA", 640, 480}, {"SVGA", 800, 600}, {"HD", 1280, 720},
+      {"UXGA", 1600, 1200}, {"FHD", 1920, 1080}, {"QXGA", 2048, 1536}, {"5MP", 2592, 1944}};
+    w = 640; h = 480;
+    for (auto &e : t)
+      if (!strcmp(r, e.n)) { w = e.w; h = e.h; }
+  }
+
   // Raw register read, for wiring checks
   uint8_t peek(uint8_t addr) { return read(addr); }
 
   // Takes a JPEG into the camera's FIFO and returns its length (0 on failure).
-  uint32_t captureToFifo(const char *res, uint32_t timeoutMs = 5000) {
+  // minShots > 1 throws away frames first, so exposure can settle after a reset.
+  uint32_t captureToFifo(const char *res, uint32_t timeoutMs = 5000, int minShots = 1) {
     if (!id_) return 0;
     uint8_t code = resCode(res);
-    int shots = 1;
+    int shots = minShots;
     if (code != curRes_) {
       curRes_ = 0xFF;                  // a partial update must be retried
       if (!waitIdle(2500) || !configure(0x20, 0x01) || !configure(0x21, code)) return 0;
       curRes_ = code;
-      shots = 2;                       // first frame after a size change can be stale
+      if (shots < 2) shots = 2;        // first frame after a size change can be stale
     }
     uint32_t len = 0;
     for (int i = 0; i < shots; i++) {

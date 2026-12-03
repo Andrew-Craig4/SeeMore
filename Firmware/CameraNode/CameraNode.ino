@@ -179,10 +179,37 @@ void markAll(bool on) {
 // {"cmd":"img","cam":"tele","res":"5MP","x":..,"y":..,"w":..,"h":..,"out":160,"q":35}
 // x/y/w/h: crop in full-image pixels (leave out for the whole frame). out: longest side of the
 // sent image, 16-320. q: JPEG quality 1-100. Replies, then sends the JPEG as binary packets.
+// Camera recovery. A camera that resets itself (for example on a supply dip) goes back to its
+// default settings, while the driver still thinks the last resolution is set, so later frames
+// fail or come out wrong. When a capture fails or comes back black, reset the camera, let its
+// exposure settle for a few frames, and try once more.
+const int DARK_MEAN = 2;               // average brightness at or below this = black frame
+const int SETTLE_SHOTS = 3;            // frames thrown away after a camera reset
+const uint32_t REDETECT_MS = 20000;    // how often status may re-check a missing camera
+const uint32_t MAX_JPEG = 3u << 20;     // a 5 MP JPEG is well under this; bigger = garbage length
+uint32_t lastRedetect = 0;
+uint16_t camRecoveries = 0;            // reported in status, to see how often this happens
+
+bool recoverCamera(ArducamMega &cam, const char *name) {
+  uint8_t id = cam.begin(800);
+  camRecoveries++;
+  Serial.printf("camera %s reset for recovery: id 0x%02X\n", name, id);
+  return id != 0;
+}
+
+// Quick re-check of cameras that weren't found, at most every REDETECT_MS.
+void redetectCameras() {
+  if (millis() - lastRedetect < REDETECT_MS) return;
+  lastRedetect = millis();
+  if (!camTele.ok()) Serial.printf("tele camera re-check: 0x%02X\n", camTele.begin(400));
+  if (!camWide.ok()) Serial.printf("wide camera re-check: 0x%02X\n", camWide.begin(400));
+}
+
 void takeImage(int id, JsonDocument &in) {
   bool tele = strcmp(in["cam"] | "tele", "wide") != 0;
   ArducamMega &cam = tele ? camTele : camWide;
-  if (!cam.ok()) return reply(id, false, "camera not found");
+  const char *name = tele ? "tele" : "wide";
+  if (!cam.ok() && !cam.begin(400)) return reply(id, false, "camera not found");
   if (moving) return reply(id, false, "busy");
   const char *res = in["res"] | "5MP";
   img::Request rq;
@@ -196,24 +223,45 @@ void takeImage(int id, JsonDocument &in) {
   if (!img_.buf) img_.buf = (uint8_t *)IMG_MALLOC(IMG_MAX);
   if (!img_.buf) return reply(id, false, "out of memory");
 
-  uint32_t t0 = millis();
-  uint32_t full = cam.captureToFifo(res);
-  uint32_t tCap = millis() - t0;
-  if (full < 2) return reply(id, false, "capture failed");
-  uint8_t *jpg = (uint8_t *)IMG_MALLOC(full + 16);
-  if (!jpg) return reply(id, false, "out of memory");
-  t0 = millis();
-  cam.readFifo(jpg, full);
-  uint32_t tRead = millis() - t0;
-  if (jpg[0] != 0xFF || jpg[1] != 0xD8) { free(jpg); return reply(id, false, "bad jpeg from camera"); }
-
   markAll(false);                      // the old image is about to be overwritten
-  img::Result r = img::cropToJpeg(jpg, full, rq, img_.buf, IMG_MAX, nowMs);
-  free(jpg);
-  Serial.printf("img: full %u B, crop %d,%d %dx%d -> %dx%d, %u B, cap %u read %u dec %u enc %u ms\n",
-                (unsigned)full, r.x, r.y, r.w, r.h, r.outW, r.outH, (unsigned)r.bytes,
-                tCap, tRead, r.msDecode, r.msEncode);
-  if (r.err) { img_.total = 0; return reply(id, false, img::errText(r.err)); }
+  img::Result r;
+  uint32_t full = 0, tCap = 0, tRead = 0;
+  const char *fail = nullptr;
+  bool retried = false;
+  int expW, expH;
+  ArducamMega::resSize(res, expW, expH);
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (attempt) {
+      Serial.printf("img: %s camera %s, recovering\n", name, fail);
+      if (!recoverCamera(cam, name)) { img_.total = 0; return reply(id, false, "camera not found"); }
+      retried = true;
+    }
+    fail = nullptr;
+    uint32_t t0 = millis();
+    full = cam.captureToFifo(res, 5000, attempt ? SETTLE_SHOTS : 1);
+    tCap = millis() - t0;
+    if (full < 2) { fail = "capture failed"; continue; }
+    if (full > MAX_JPEG) { fail = "bad length from camera"; continue; }
+    uint8_t *jpg = (uint8_t *)IMG_MALLOC(full + 16);
+    if (!jpg) { fail = "out of memory"; continue; }
+    t0 = millis();
+    cam.readFifo(jpg, full);
+    tRead = millis() - t0;
+    if (jpg[0] != 0xFF || jpg[1] != 0xD8) { free(jpg); fail = "bad jpeg from camera"; continue; }
+    r = img::cropToJpeg(jpg, full, rq, img_.buf, IMG_MAX, nowMs);
+    free(jpg);
+    Serial.printf("img: full %u B, crop %d,%d %dx%d -> %dx%d, %u B, mean %d, cap %u read %u dec %u enc %u ms\n",
+                  (unsigned)full, r.x, r.y, r.w, r.h, r.outW, r.outH, (unsigned)r.bytes, r.mean,
+                  tCap, tRead, r.msDecode, r.msEncode);
+    if (r.err == img::E_DECODE) { fail = "decode failed"; continue; }
+    // Wrong frame size = the camera lost its settings. Reset and retry once; if a reset camera
+    // still disagrees, send what it gives (with "src") rather than failing every capture.
+    if (r.srcW && (r.srcW != expW || r.srcH != expH) && !attempt) { fail = "wrong resolution"; continue; }
+    if (r.err) { img_.total = 0; return reply(id, false, img::errText(r.err)); }   // request problem, not the camera
+    if (r.mean <= DARK_MEAN && !attempt) { fail = "black frame"; continue; }       // retry once; a real dark scene is still sent
+    break;
+  }
+  if (fail) { img_.total = 0; return reply(id, false, fail); }
 
   img_.id++;
   img_.len = r.bytes;
@@ -235,6 +283,9 @@ void takeImage(int id, JsonDocument &in) {
   d["pkts"] = img_.total;
   JsonArray ms = d["ms"].to<JsonArray>();
   ms.add(tCap); ms.add(tRead); ms.add(r.msDecode); ms.add(r.msEncode);
+  if (retried) d["retried"] = true;
+  if (r.mean <= DARK_MEAN) d["dark"] = true;
+  if (r.srcW != expW || r.srcH != expH) { JsonArray src = d["src"].to<JsonArray>(); src.add(r.srcW); src.add(r.srcH); }
   if (send(d)) markAll(true);
   else img_.total = 0;
 }
@@ -288,9 +339,11 @@ void handle(const char *msg) {
     int mv = limitsMv();
     d["lim"] = limitsState(mv);
     d["limMv"] = mv;
+    redetectCameras();
     d["tele"] = camTele.ok();
     d["wide"] = camWide.ok();
     d["speed"] = maxSpeed;
+    d["camResets"] = camRecoveries;
     d["enc"] = secureLink.encrypted();
     send(d);
   } else if (!strcmp(cmd, "move") || !strcmp(cmd, "jog")) {

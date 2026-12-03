@@ -205,6 +205,7 @@ struct Result {
   int outW = 0, outH = 0;
   size_t bytes = 0;
   uint32_t msDecode = 0, msEncode = 0;
+  int mean = -1;            // average brightness of the sent image, 0-255
 };
 enum { E_OK = 0, E_DECODE, E_MEMORY, E_RECT, E_TOOBIG };
 static const char *errText(int e) {
@@ -285,6 +286,9 @@ static Result cropToJpeg(uint8_t *jpg, size_t len, Request rq, uint8_t *out, siz
   if (!o.px) { free(g.px); r.err = E_MEMORY; return r; }
   resize(g, offX, offY, o);
   free(g.px);
+  uint64_t sum = 0;
+  for (int i = 0; i < o.w * o.h; i++) sum += o.px[i];
+  r.mean = (int)(sum / ((uint64_t)o.w * o.h));
   r.bytes = encodeGray(o.px, o.w, o.h, rq.quality, out, outCap);
   free(o.px);
   r.msEncode = clockMs() - t0;
